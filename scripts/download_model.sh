@@ -2,17 +2,21 @@
 # Download DeepSeek-V4.1-Flash-1017 EXL3 2.75 bpw + the two official 1017 Engram shards into ONE folder.
 #
 #   bash scripts/download_model.sh [target-dir] [worker-host]
+#   REL=1214 bash scripts/download_model.sh [target-dir] [worker-host]     # the 1214 release instead
 #
-# target-dir   default: ~/models/DeepSeek-V4.1-Flash-1017-EXL3-2.75bpw-DGX-Spark  (needs ~420 GB free)
+# target-dir   default: ~/models/DeepSeek-V4.1-Flash-$REL-EXL3-2.75bpw-DGX-Spark  (needs ~420 GB free)
 # worker-host  optional: after the download, copy the folder to the second Spark (same path) with rsync,
 #              ideally over the direct fabric link (e.g. its 10.x address) instead of downloading twice.
 #
 # Safe to re-run: hf download skips finished files and resumes partial ones.
 set -euo pipefail
-DIR=${1:-$HOME/models/DeepSeek-V4.1-Flash-1017-EXL3-2.75bpw-DGX-Spark}
+REL=${REL:-1017}                               # 1017 or 1214
+case "$REL" in 1017|1214) ;; *) echo "REL must be 1017 or 1214"; exit 1;; esac
+DIR=${1:-$HOME/models/DeepSeek-V4.1-Flash-$REL-EXL3-2.75bpw-DGX-Spark}
 WORKER=${2:-}
-QUANT=HeNryous/DeepSeek-V4.1-Flash-1017-EXL3-2.75bpw-DGX-Spark
-BASE=deepseek-ai/DeepSeek-V4.1-Flash-1017      # the 1017 shards! the older V4.1 has same-named files with other content
+QUANT=HeNryous/DeepSeek-V4.1-Flash-$REL-EXL3-2.75bpw-DGX-Spark
+BASE=deepseek-ai/DeepSeek-V4.1-Flash-$REL      # the shards of the SAME release! 1017, 1214 and the older V4.1 have
+                                               # same-named files of the same size with other content (compare sha256)
 E1=model-00047-of-00048.safetensors; S1=101535150936
 E2=model-00048-of-00048.safetensors; S2=101537926640
 

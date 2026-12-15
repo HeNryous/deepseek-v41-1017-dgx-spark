@@ -1,0 +1,167 @@
+dsv41 patch 0099 (01.12.2026): KV offload admission control (0084), admission slots are released from live state.
+Why: 0084 lets at most N requests (default 2) have offload work in flight; another request whose next chunk is
+offloaded waits for a slot, for at most VLLM_DSV41_OFFLOAD_ADMIT_WAIT_S (120 s). On 01.12. two waiting requests
+that the scheduler no longer scanned held both slots for 289 s, and the wait limit did not end it: it was checked
+only when a waiter was scanned.
+How: (a) a slot is held only by an in-flight load job, by pending 0084 rounds, or, while the request is not
+running, by a deferred lookup that was refreshed within VLLM_DSV41_ADMIT_HOLD_S (15 s) and is not deferred for
+longer than the wait limit. A hit that was never turned into a load holds nothing; a stale holder is dropped with
+one WARNING. (b) The wait limit is enforced at every scheduler step for all waiters, scanned or not; a waiter past
+it proceeds as without admission control.
+Not touched: the load, store, round and lookup paths (0077, 0081, 0084 rounds, 0098).
+Tests (CPU, without the engine): 9 of 9 own tests of the admission code, the 0098 tests still 18 of 18.
+Switch: VLLM_DSV41_ADMIT_FIX (default on; 0 = behaviour of v37). Image v38 = v37 + 0099.
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py	2026-11-28 02:10:54.521088231 +0100
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py	2026-12-01 21:43:43.332471429 +0100
+@@ -99,6 +99,15 @@
+ )
+ # absolute per-request limit of the admission wait (never reset); afterwards the request proceeds as in v24
+ _DSV41_ADMIT_WAIT_S = _dsv41_env_number("VLLM_DSV41_OFFLOAD_ADMIT_WAIT_S", 120.0)
++# dsv41 patch 0099: admission slots are released from live state (incident 01.12.2026: two WAITING requests the
++# scheduler no longer scanned held both slots for 289 s, and the 120 s wait limit was checked only when a waiter
++# was scanned). With the fix (default on, 0 = v37 behaviour):
++#   (a) a slot is held only by an in-flight load job, pending 0084 rounds, or - while not running - a deferred
++#       lookup (promotions) refreshed within VLLM_DSV41_ADMIT_HOLD_S and not deferred longer than the wait limit;
++#       a hit that was never turned into a load no longer holds a slot; stale holders are dropped (one WARNING);
++#   (b) the wait limit is enforced at every scheduler step for all waiters, scanned or not.
++_DSV41_ADMIT_FIX = os.environ.get("VLLM_DSV41_ADMIT_FIX", "1").strip() != "0"
++_DSV41_ADMIT_HOLD_S = _dsv41_env_number("VLLM_DSV41_ADMIT_HOLD_S", 15.0)
+ 
+ KV_LOAD_TIERS_KEY = "kv_load_tiers"
+ MATCHER_MEDIUM_KEY = "medium"
+@@ -431,6 +440,12 @@
+     dsv41_wait_since: float | None = None
+     # dsv41 patch 0084 v26h: the absolute admission wait ran out; proceeds as in v24 from now on
+     dsv41_gave_up: bool = False
++    # dsv41 patch 0099: start of the current run of deferred lookups (admission counts), None = no run
++    dsv41_hold_since: float | None = None
++    # dsv41 patch 0099: last refresh of that run (admission or a real lookup that was deferred again)
++    dsv41_hold_seen: float | None = None
++    # dsv41 patch 0099: the stale-holder WARNING was logged for the current run
++    dsv41_stale_warned: bool = False
+ 
+     def __post_init__(self) -> None:
+         self.group_states = tuple(
+@@ -731,6 +746,12 @@
+                 self._dsv41_max_loads,
+                 _DSV41_ADMIT_WAIT_S,
+             )
++            logger.info(
++                "dsv41 patch 0099: admission slots from live state %s (deferred holds expire after %.0f s "
++                "without a refresh; wait limit checked every step)",
++                "on" if _DSV41_ADMIT_FIX else "off",
++                _DSV41_ADMIT_HOLD_S,
++            )
+ 
+     def _maybe_observe_lookup_async_delay(
+         self, req_status: RequestOffloadState
+@@ -1260,13 +1281,63 @@
+             return True
+         if request.status == RequestStatus.RUNNING:
+             return False
+-        return req_status.dsv41_last_hit != 0
++        if not _DSV41_ADMIT_FIX:
++            return req_status.dsv41_last_hit != 0
++        # dsv41 patch 0099: a hit (> 0) without a load job holds nothing (the scheduler did not load it: the
++        # request waits for compute, or its hit was cut); a deferred lookup holds only while it is fresh
++        if req_status.dsv41_last_hit is None:
++            return self._dsv41_hold_stale(req_status, time.monotonic()) is None
++        return False
++
++    def _dsv41_hold_stale(self, req_status: RequestOffloadState, now: float) -> float | None:
++        """dsv41 patch 0099: age of a deferred-lookup hold that ran out (not refreshed within
++        _DSV41_ADMIT_HOLD_S, or deferred for longer than the wait limit), None while it is fresh."""
++        if req_status.dsv41_hold_since is None or req_status.dsv41_hold_seen is None:
++            req_status.dsv41_hold_since = req_status.dsv41_hold_seen = now
++        if (
++            now - req_status.dsv41_hold_seen > _DSV41_ADMIT_HOLD_S
++            or now - req_status.dsv41_hold_since > _DSV41_ADMIT_WAIT_S
++        ):
++            return now - req_status.dsv41_hold_since
++        return None
++
++    def _dsv41_hold_refresh(
++        self, req_status: RequestOffloadState, now: float, prev_last_hit: int | None
++    ) -> None:
++        """dsv41 patch 0099: an admission or a deferred lookup. Starts a new hold run unless the previous
++        lookup was deferred too (a re-admission does not reset the age of a run that never resolved)."""
++        if prev_last_hit is not None or req_status.dsv41_hold_since is None:
++            req_status.dsv41_hold_since = now
++            req_status.dsv41_stale_warned = False
++        req_status.dsv41_hold_seen = now
+ 
+     def _dsv41_inflight(self) -> int:
+         """Number of requests with offload work in flight; drops stale holders."""
+         stale = [rid for rid in self._dsv41_holders if not self._dsv41_holds(rid)]
+         for rid in stale:
+             self._dsv41_holders.discard(rid)
++        if _DSV41_ADMIT_FIX and stale:  # dsv41 patch 0099: one WARNING per stale hold run
++            now = time.monotonic()
++            for rid in stale:
++                req_status = self._req_status.get(rid)
++                if (
++                    req_status is None
++                    or req_status.dsv41_stale_warned
++                    or req_status.dsv41_last_hit is not None
++                    or not self._dsv41_alive(rid)
++                    or req_status.req.status == RequestStatus.RUNNING
++                ):
++                    continue
++                age = self._dsv41_hold_stale(req_status, now)
++                if age is None:
++                    continue
++                req_status.dsv41_stale_warned = True
++                logger.warning(
++                    "dsv41 patch 0099: request %s dropped as a stale admission holder after %.1f s "
++                    "(deferred lookup, last refresh %.1f s ago; in flight now: %d of %d)",
++                    rid, age, now - (req_status.dsv41_hold_seen or now),
++                    len(self._dsv41_holders), self._dsv41_max_loads,
++                )
+         return len(self._dsv41_holders)
+ 
+     def _dsv41_probe(self, req_status: RequestOffloadState) -> LookupResult:
+@@ -1310,6 +1381,8 @@
+             )
+             if ahead < free:
+                 self._dsv41_holders.add(rid)
++                if _DSV41_ADMIT_FIX:  # dsv41 patch 0099
++                    self._dsv41_hold_refresh(req_status, now, req_status.dsv41_last_hit)
+                 req_status.dsv41_last_hit = None  # holds the slot until its lookup says otherwise
+                 if self._dsv41_waiters.pop(rid, None) is not None:
+                     logger.info(
+@@ -1355,6 +1428,8 @@
+         """Record a real lookup. A deferred lookup (promotions running) or a hit makes the request a holder,
+         also one that was not admitted (fresh prompt with CPU hits, gave up, or a race with the probe): it
+         has work in flight and is counted. A 0 result lets _dsv41_holds drop it (unless rounds pend)."""
++        if _DSV41_ADMIT_FIX and num_hit_tokens is None:  # dsv41 patch 0099: refresh the deferred hold
++            self._dsv41_hold_refresh(req_status, time.monotonic(), req_status.dsv41_last_hit)
+         req_status.dsv41_last_hit = num_hit_tokens
+         if num_hit_tokens is None or num_hit_tokens > 0:
+             self._dsv41_holders.add(req_status.req.request_id)
+@@ -1378,9 +1453,25 @@
+             self._dsv41_holders.discard(rid)
+         for rid in scheduler_output.finished_req_ids or ():
+             self._dsv41_drop(rid, "finished")
+-        self._dsv41_inflight()
++        inflight = self._dsv41_inflight()
+         for rid in [w for w in self._dsv41_waiters if not self._dsv41_alive(w)]:
+             self._dsv41_drop(rid, "gone")
++        if _DSV41_ADMIT_FIX:
++            # dsv41 patch 0099: the absolute wait limit holds for every waiter, also one the scheduler does not
++            # reach in its scan (a request ahead of it ends the pass); it then proceeds as without admission control
++            now = time.monotonic()
++            for rid in list(self._dsv41_waiters):
++                req_status = self._req_status.get(rid)
++                since = req_status.dsv41_wait_since if req_status is not None else None
++                if since is None or now - since < _DSV41_ADMIT_WAIT_S:
++                    continue
++                req_status.dsv41_gave_up = True
++                self._dsv41_waiters.pop(rid, None)
++                logger.warning(
++                    "dsv41 patch 0099: request %s gives up waiting for a slot after %.1f s (checked at step end; "
++                    "in flight: %d of %d); CPU-tier hits or compute, as without admission control",
++                    rid, now - since, inflight, self._dsv41_max_loads,
++                )
+ 
+     def update_state_after_alloc(
+         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int

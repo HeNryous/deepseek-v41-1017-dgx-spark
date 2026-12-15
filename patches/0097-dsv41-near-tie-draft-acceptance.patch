@@ -1,0 +1,352 @@
+dsv41 patch 0097: near-tie draft acceptance for the DSpark greedy draft (TEST, off by default)
+
+Port of github.com/rsvbitrix/spark-ds41f-near-tie-acceptance (patch/lenient.py, "typical" rule, 15.11.2026, written
+for spark-ds41f 1107 and its TileLang kernel tilelang_rejection.py) to the code of image dsv41-serve:v35. This fork
+has no TileLang rejection kernel; production verifies with the Triton kernel `_rejection_kernel` in
+vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py (rejection_sample_method standard, one-hot greedy draft,
+draft_logits None). The rule is ported into that kernel.
+
+Rule, level k (0 < k <= 1), for one draft token x verified against the target row:
+  accept x outright when  logit(x) - max_v logit(v) >= log(k),  i.e.  p(x) >= k * max_v p(v);
+  otherwise verify exactly as before: accept iff log p(x) > log(u), u = tl_rand32(seed, pos).
+  A rejected row is resampled as before. The first rejected or invalid draft ends the chain as before.
+Distribution: the PROCESSED target logits, the tensor the exact test already reads: after the grammar mask and
+after Sampler.apply_sampling_params (logits processors such as penalties, logit bias and bad words, thinking-budget
+forcing, temperature, min-p, top-k/top-p). A token those steps removed has logit -inf and is never accepted.
+Same in the source: its kernel also reads the processed logits (temperature is applied before the kernel; the
+kernel uses the temperature only for the greedy test and, in the source, as the side channel that names k).
+With production sampling (T 1.0, top_p 1.0, no penalties) apply_sampling_params returns the logits unchanged, so
+processed = the model's own distribution.
+Not ported: the "lenience" rule min(1, p/l) (the source advises against it) and the temperature side channel.
+Not touched: greedy requests (temperature 0), block verification, synthetic rates, drafts with cached draft
+logits, the resample kernel, everything else in sampling.
+
+Switch (read once per process, at import of sample/states.py; every TP rank logs one line at RejectionSampler
+construction, "DSV41 near-tie draft acceptance (patch 0097): ..."):
+  VLLM_DSV41_NEAR_TIE_K=k    engine-wide level. Unset, empty, 0 or invalid (not in (0, 1]) = off.
+  VLLM_DSV41_NEAR_TIE_REQ=1  a request may name its own level with vllm_xargs {"near_tie_k": k}; 0 or an invalid
+                             value = exact for that request. Without this switch the request field is ignored.
+Both unset (production): SamplingStates.near_tie_k is None, nothing is allocated or written per request,
+rejection_sample() gets near_tie_k=None and compiles the kernel with NEAR_TIE=False. That specialization has the
+same PTX code section as the v35 kernel (tests/compile_test.py, sm_121). With a switch set, a batch in which no
+request has a level > 0 still takes NEAR_TIE=False.
+
+TP: the decision is a function of the processed target logits row, the draft token id and the request's level.
+The first two are the inputs of the exact test, which every rank already evaluates on its own; no rank-local value
+(timing, confidence, host RNG) is added, so no broadcast is needed (unlike the adaptive budgets of upstream
+#62769). The level is the same on all ranks: the launcher passes one DOCKER_ENV to both ranks, and a per-request
+level travels inside SamplingParams in the scheduler output every rank receives.
+
+Tests (offline, without the engine): neartie_test.py: v35 kernel against this kernel under TRITON_INTERPRET=1;
+compile_test.py: both kernels through the Triton compiler for sm_121 without a GPU; states_test.py: switch.
+Measured in the serve afterwards, see the README ("near-tie acceptance"): k 0.7 made long interactive agent
+sessions fall into repetition loops (17 of 32 replays, exact 3 of 56); we use it for background requests only.
+---
+diff --git a/vllm/v1/worker/gpu/sample/states.py b/vllm/v1/worker/gpu/sample/states.py
+--- a/vllm/v1/worker/gpu/sample/states.py
++++ b/vllm/v1/worker/gpu/sample/states.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
++
+ import numpy as np
+ import torch
+ 
+@@ -10,6 +12,39 @@
+ from vllm.v1.worker.gpu.sample.min_p import apply_min_p
+ 
+ NO_LOGPROBS = -1
++
++
++# patch 0097 (dsv41, TEST): near-tie draft acceptance, after
++# github.com/rsvbitrix/spark-ds41f-near-tie-acceptance. Level k: a greedy (one-hot)
++# draft token x is accepted outright when the target gives it at least k times the
++# probability of the target's best token, p(x) >= k * max_v p(v), with p taken from
++# the processed logits (the distribution the request samples from: after temperature,
++# top-k/top-p/min-p, penalties, logit bias and grammar mask). Otherwise the row is
++# verified exactly as before. k = 0 is off.
++#   VLLM_DSV41_NEAR_TIE_K=k    engine-wide level, 0 < k <= 1. Unset, 0 or invalid = off.
++#   VLLM_DSV41_NEAR_TIE_REQ=1  a request may name its own level (0 = exact) with
++#                              vllm_xargs {"near_tie_k": k}. Without this switch the
++#                              request field is ignored.
++# Both are read once per process, at import. With both unset no per-request level
++# exists (SamplingStates.near_tie_k is None) and verification takes the unpatched
++# kernel specialization.
++def near_tie_level(value: object) -> float:
++    """The level in (0, 1], or 0.0 (off) for anything else. Never raises."""
++    if isinstance(value, bool):
++        return 0.0
++    try:
++        k = float(value)  # type: ignore[arg-type]
++    except (TypeError, ValueError, OverflowError):
++        return 0.0
++    # A NaN fails both comparisons.
++    return k if 0.0 < k <= 1.0 else 0.0
++
++
++NEAR_TIE_K_RAW = os.environ.get("VLLM_DSV41_NEAR_TIE_K", "")
++NEAR_TIE_K = near_tie_level(NEAR_TIE_K_RAW.strip() or "0")
++NEAR_TIE_REQ = os.environ.get("VLLM_DSV41_NEAR_TIE_REQ", "0").strip() == "1"
++NEAR_TIE_ENABLED = NEAR_TIE_K > 0.0 or NEAR_TIE_REQ
++NEAR_TIE_XARG = "near_tie_k"
+ _NP_INT64_MIN = np.iinfo(np.int64).min
+ _NP_INT64_MAX = np.iinfo(np.int64).max
+ 
+@@ -27,6 +62,11 @@
+         # Tracks whether `seed` was set explicitly by the user, so callers
+         # can fall back from RNG paths that don't honor per-request seeds.
+         self.seeds_set = np.zeros(max_num_reqs, dtype=bool)
++        # patch 0097: near-tie level of each request, 0 = exact verification.
++        # None when the switch is off: nothing is allocated, written or read.
++        self.near_tie_k: UvaBackedTensor | None = None
++        if NEAR_TIE_ENABLED:
++            self.near_tie_k = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
+ 
+         # Initialize top_k and top_p manually because 0 is an invalid value for them.
+         self.top_k.np.fill(self.vocab_size)
+@@ -57,6 +97,15 @@
+             seed = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX)
+         self.seeds.np[req_idx] = seed
+ 
++        if self.near_tie_k is not None:
++            # patch 0097. Always written, so a reused slot never keeps an old level.
++            near_tie_k = NEAR_TIE_K
++            if NEAR_TIE_REQ and sampling_params.extra_args:
++                requested = sampling_params.extra_args.get(NEAR_TIE_XARG)
++                if requested is not None:
++                    near_tie_k = near_tie_level(requested)
++            self.near_tie_k.np[req_idx] = near_tie_k
++
+         num_logprobs = sampling_params.logprobs
+         if num_logprobs is None:
+             num_logprobs = NO_LOGPROBS
+@@ -77,6 +126,8 @@
+         self.top_k.copy_to_uva()
+         self.min_p.copy_to_uva()
+         self.seeds.copy_to_uva()
++        if self.near_tie_k is not None:
++            self.near_tie_k.copy_to_uva()
+ 
+     def apply_temperature(
+         self,
+@@ -125,6 +176,12 @@
+     def any_greedy(self, idx_mapping_np: np.ndarray) -> bool:
+         return bool(np.any(self.temperature.np[idx_mapping_np] == 0.0))
+ 
++    def any_near_tie(self, idx_mapping_np: np.ndarray) -> bool:
++        """patch 0097: does any request of this batch use near-tie acceptance?"""
++        if self.near_tie_k is None:
++            return False
++        return bool(np.any(self.near_tie_k.np[idx_mapping_np] > 0.0))
++
+     def any_explicit_seed(self, idx_mapping_np: np.ndarray) -> bool:
+         return bool(np.any(self.seeds_set[idx_mapping_np]))
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -8,6 +8,7 @@
+ 
+ from vllm.config import SpeculativeConfig
+ from vllm.config.model import PROCESSED_LOGPROBS_MODES
++from vllm.logger import init_logger
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.outputs import LogprobsTensors
+ from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
+@@ -20,11 +21,18 @@
+ from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
+ from vllm.v1.worker.gpu.sample.sampler import Sampler
+-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
++from vllm.v1.worker.gpu.sample.states import (
++    NEAR_TIE_K,
++    NEAR_TIE_K_RAW,
++    NEAR_TIE_REQ,
++    NO_LOGPROBS,
++)
+ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+     rejection_sample,
+ )
+ 
++logger = init_logger(__name__)
++
+ # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
+ # TODO(mgoin): Chunking is a workaround. The rejection kernels already upcast
+ # per vocab block on load and apply ops like temperature and gumbel, so folding
+@@ -173,6 +181,24 @@
+             )
+         elif rejection_sample_method == "block":
+             self.use_block_verification = True
++        # patch 0097: set when the first batch with a near-tie level is verified.
++        self._near_tie_seen = False
++        # patch 0097 (TEST): the level is read once, at import of sample/states.py.
++        # Every TP rank logs its own line; the lines must agree (ranks that used
++        # different levels would accept different tokens).
++        logger.info(
++            "DSV41 near-tie draft acceptance (patch 0097): VLLM_DSV41_NEAR_TIE_K=%r "
++            "-> k=%.6g (%s), per-request vllm_xargs near_tie_k %s, "
++            "rejection_sample_method=%s%s",
++            NEAR_TIE_K_RAW,
++            NEAR_TIE_K,
++            "on" if NEAR_TIE_K > 0.0 else "off",
++            "allowed (VLLM_DSV41_NEAR_TIE_REQ=1)" if NEAR_TIE_REQ else "ignored",
++            rejection_sample_method,
++            ""
++            if rejection_sample_method == "standard"
++            else " (near-tie applies to the standard method only)",
++        )
+ 
+     def _get_logprobs_tensors(
+         self,
+@@ -265,6 +291,21 @@
+             expanded_local_pos,
+             seq_lens_upper_bound_np,
+         )
++        # patch 0097: per-request near-tie levels, only when a request of this
++        # chunk has one. None selects the unpatched kernel specialization.
++        near_tie_k = None
++        sampling_states = self.sampler.sampling_states
++        if getattr(
++            sampling_states, "near_tie_k", None
++        ) is not None and sampling_states.any_near_tie(idx_mapping_np):
++            near_tie_k = sampling_states.near_tie_k.gpu
++            if not self._near_tie_seen:
++                self._near_tie_seen = True
++                logger.info(
++                    "DSV41 near-tie draft acceptance (patch 0097): first batch "
++                    "verified with a near-tie level (levels of this batch: %s)",
++                    sorted({float(k) for k in sampling_states.near_tie_k.np[idx_mapping_np]}),
++                )
+         sampled, num_sampled = rejection_sample(
+             processed_logits,
+             draft_logits,
+@@ -280,6 +321,7 @@
+             self.synthetic_conditional_rates,
+             use_fp64=self.sampler.use_fp64_gumbel,
+             use_block_verification=self.use_block_verification,
++            near_tie_k=near_tie_k,
+             **self._watermarking_kwargs(
+                 draft_sampled, expanded_idx_mapping, expanded_local_pos
+             ),
+diff --git a/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py b/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+@@ -191,6 +191,38 @@
+ 
+ 
+ @triton.jit
++def _compute_near_tie_shifted(
++    token,
++    logit_idx,
++    # [num_logits, V]
++    target_logits_ptr,
++    target_logits_stride,
++    # [num_logits, num_blocks]
++    target_local_max_ptr,
++    target_local_max_stride,
++    vocab_num_blocks,
++    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
++):
++    """patch 0097: log of p(token) / max_v p(v) for one target row.
++
++    The target's logit of the token minus the row's largest logit, both from the
++    processed logits (the normalizer cancels). It is <= 0, and -inf for a token
++    that top-k/top-p/min-p or a grammar mask removed.
++    """
++    target_logit = tl.load(
++        target_logits_ptr + logit_idx * target_logits_stride + token,
++    ).to(tl.float32)
++    blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
++    blocks_mask = blocks < vocab_num_blocks
++    maxes = tl.load(
++        target_local_max_ptr + logit_idx * target_local_max_stride + blocks,
++        mask=blocks_mask,
++        other=float("-inf"),
++    )
++    return target_logit - tl.max(maxes, axis=0)
++
++
++@triton.jit
+ def _compute_local_logits_stats_kernel(
+     # [num_logits, num_blocks]
+     target_local_argmax_ptr,
+@@ -533,11 +565,14 @@
+     # [num_logits, num_blocks]
+     local_residual_mass_ptr,
+     local_residual_mass_stride,
++    # [max_num_reqs], patch 0097; only read when NEAR_TIE
++    near_tie_k_ptr,
+     vocab_num_blocks,
+     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+     HAS_DRAFT_LOGITS: tl.constexpr,
+     SYNTHETIC_MODE: tl.constexpr,
+     USE_BLOCK_VERIFICATION: tl.constexpr,
++    NEAR_TIE: tl.constexpr,
+ ):
+     req_idx = tl.program_id(0)
+     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+@@ -660,6 +695,25 @@
+                     # Probability ratio test: p(x) > u * q(x)
+                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
+                     accepted = target_logprob > tl.log(u) + draft_logprob
++                    if NEAR_TIE:
++                        # patch 0097 (near-tie acceptance of a one-hot draft): a
++                        # draft the target rates at least k times as likely as its
++                        # own best token is accepted outright. k = 0: exact only.
++                        near_tie_k = tl.load(near_tie_k_ptr + req_state_idx).to(
++                            tl.float32
++                        )
++                        if near_tie_k > 0.0:
++                            shifted = _compute_near_tie_shifted(
++                                draft_sampled,
++                                logit_idx,
++                                target_logits_ptr,
++                                target_logits_stride,
++                                target_local_max_ptr,
++                                target_local_max_stride,
++                                vocab_num_blocks,
++                                PADDED_VOCAB_NUM_BLOCKS,
++                            )
++                            accepted |= shifted >= tl.log(near_tie_k)
+                 verifying = accepted
+                 accepted_length += accepted
+                 tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
+@@ -1039,6 +1093,8 @@
+     watermarking: torch.Tensor | None = None,
+     watermarking_skip_mask: torch.Tensor | None = None,
+     watermark_key: int | None = None,
++    # [max_num_reqs], patch 0097: near-tie level of each request (0 = exact).
++    near_tie_k: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+     assert draft_logits is None or (
+@@ -1212,6 +1268,14 @@
+         cumulative_log_p = None
+         local_residual_mass = None
+ 
++    # patch 0097: near-tie acceptance exists for the standard method with a
++    # one-hot draft only (the path the DSpark greedy draft takes).
++    near_tie = (
++        near_tie_k is not None
++        and not has_draft_logits
++        and not use_block_verification
++        and synthetic_conditional_rates is None
++    )
+     # Sample up until the first rejected/bonus token, and store
+     # the step.
+     sampled = draft_sampled.new_empty(
+@@ -1251,11 +1315,13 @@
+         cumulative_log_p,
+         local_residual_mass,
+         local_residual_mass.stride(0) if local_residual_mass is not None else 0,
++        near_tie_k if near_tie else None,
+         vocab_num_blocks,
+         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+         HAS_DRAFT_LOGITS=has_draft_logits,
+         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+         USE_BLOCK_VERIFICATION=use_block_verification,
++        NEAR_TIE=near_tie,
+         num_warps=1,
+     )
+ 

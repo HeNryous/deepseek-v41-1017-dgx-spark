@@ -20,6 +20,7 @@ from torch.nn.parameter import Parameter
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
+from . import l2pf                    # dsv41 patch 0090: the head's first bytes into L2 (EXL3_L2PF_HEAD_MB)
 from .dense import MROW_MAX_ROWS
 from .hostcopy import copy_from_host
 
@@ -128,6 +129,10 @@ class Exl3HeadMethod(UnquantizedEmbeddingMethod):
             layer._mrow = MrowGroup([(layer.trellis.data, layer.suh.data, layer.svh.data, 0, 0)], self.k)
         logger.info("lm_head: EXL3 K%d (%d x %d per rank)%s", self.k, d, n,
                     f", exl3_mrow at <= {HEAD_MROW_MAX_ROWS} rows" if layer._mrow else "")
+        # dsv41 patch 0090 (recipe v2.0): register the trellis for l2pf's head prefetch (a no-op unless
+        # EXL3_L2PF is on and EXL3_L2PF_HEAD_MB / EXL3_L2PF_ORDER gives a head budget). The DSpark drafter shares
+        # this module (no own head: recipe 0026 is not ported), so there is one head to register.
+        l2pf.register_head([layer.trellis.data])
 
     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         rows = x.numel() // x.shape[-1]

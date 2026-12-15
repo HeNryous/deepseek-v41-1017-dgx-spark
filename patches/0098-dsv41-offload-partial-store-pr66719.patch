@@ -1,0 +1,340 @@
+dsv41 patch 0098 (28.11.2026): KV offload, store the chunks that fit when a request exceeds the CPU tier.
+Backport of upstream vLLM #66719 (merged 22.11.2026, e72fc9ae; issue #66696, 4x GB10 + DeepSeek-V4.1-Flash-1017 +
+TieringOffloadingSpec), adapted to our tree (before #64286: no store_triggers/, the compute-store path is
+OffloadingConnectorScheduler._build_store_jobs). Image v37 = v36 + 0098.
+Why: _build_store_jobs offers all not-yet-stored chunks of a request to manager.prepare_store() in one call. The CPU
+manager returned None when they exceed free + evictable chunks; the scheduler then logged "cannot store chunks"
+and did not advance next_stored_chunk_idx, so the same oversized offer came again on every step and the request was
+never offloaded (production v36: 68,435 warnings in 24 h from 390 requests, up to 1,659 per request; CPU tier 1,927
+chunks). Typical trigger: a long prompt whose prefix was a GPU prefix-cache hit (no offload load, so the cursor
+stays at 0) and whose chunks are no longer in the CPU tier.
+How: PrepareStoreOutput.keys_to_retry (default empty). CPUOffloadingManager.prepare_store(..., dsv41_partial=True)
+stores the lowest token positions that fit (offered resident chunks do not count as room, they are protected from
+eviction), keeps keys_to_store in offer order (still lines up with the GPU blocks group by group), and reports
+every offered key of a group from its first key that did not fit on as keys_to_retry. TieringOffloadingManager
+passes the flag through and does not cascade retried keys to request-level tiers. _build_store_jobs ends each
+group's store range at its first chunk to retry, so the cursor passes only stored/resident chunks; the rest is
+offered on the next step. A finished request with keys to retry warns once and counts an allocation failure.
+Differences to upstream: only the compute-store path asks for a partial store; boundary hand-offs
+(_build_aligned_boundary_store_jobs, _build_partial_tail_store_jobs) and promotions (prepare_write) keep the
+all-or-nothing result unchanged. The contract check in the scheduler logs an error instead of asserting.
+Not touched: 0077 (worker/config, one copy per chunk on rank 0), 0081 (load cap), 0084 (load rounds, admission).
+Switch: VLLM_DSV41_OFFLOAD_PARTIAL (default on; 0 = behaviour of v36, read at import in cpu/manager.py).
+--- a/vllm/v1/kv_offload/base.py
++++ b/vllm/v1/kv_offload/base.py
+@@ -159,6 +159,12 @@
+     keys_to_store: list[OffloadKey]
+     store_spec: LoadStoreSpec
+     evicted_keys: list[OffloadKey]
++    # dsv41 patch 0098 (upstream #66719): offered keys to offer again because the
++    # manager had no room. Within a group (get_offload_group_idx) they are the
++    # offered keys from the first one that did not fit on, by token position,
++    # including keys that are already stored. Disjoint from keys_to_store. Empty
++    # unless the caller asked for a partial store (dsv41_partial=True).
++    keys_to_retry: list[OffloadKey] = field(default_factory=list)
+ 
+ 
+ @dataclass
+--- a/vllm/v1/kv_offload/cpu/manager.py
++++ b/vllm/v1/kv_offload/cpu/manager.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import math  # dsv41 patch 0098
++import os  # dsv41 patch 0098
+ from collections import OrderedDict
+ from collections.abc import Collection, Iterable
+ from dataclasses import dataclass, field
+@@ -28,6 +30,15 @@
+ from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+ from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
+ 
++# dsv41 patch 0098 (backport of upstream vLLM #66719): when a request offers more new
++# chunks than the CPU tier has free plus evictable room, store the leading chunks that
++# fit (lowest token positions first) and report the rest in keys_to_retry, instead of
++# returning None. The scheduler's compute-store path asks for this with
++# dsv41_partial=True and offers the rest again on later steps. All other callers
++# (promotions via prepare_write, boundary hand-offs) keep the all-or-nothing result.
++# Default on; VLLM_DSV41_OFFLOAD_PARTIAL=0 restores the old behaviour.
++_DSV41_OFFLOAD_PARTIAL = os.environ.get("VLLM_DSV41_OFFLOAD_PARTIAL", "1").strip() != "0"
++
+ 
+ @dataclass(slots=True)
+ class _RequestCacheAccess:
+@@ -240,11 +251,16 @@
+                 self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
+                 self._policy.mark_evictable(key)
+ 
++    # dsv41 patch 0098: the scheduler passes dsv41_partial=True only when this is set
++    dsv41_partial_store: bool = _DSV41_OFFLOAD_PARTIAL
++
+     @override
+     def prepare_store(
+         self,
+         keys: Collection[OffloadKey],
+         req_context: ReqContext,
++        *,
++        dsv41_partial: bool = False,  # dsv41 patch 0098
+     ) -> PrepareStoreOutput | None:
+         keys = list(keys)
+         if self.counts is not None:
+@@ -300,6 +316,57 @@
+                 evicted_keys=[],
+             )
+ 
++        # dsv41 patch 0098 (upstream #66719): trim an offer that does not fit.
++        keys_to_retry: list[OffloadKey] = []
++        if dsv41_partial and self.dsv41_partial_store:
++            # Offered resident chunks are protected from eviction below, so the
++            # evictable ones among them are no room for this offer.
++            offered_evictable = 0
++            for key in set(keys):
++                chunk = self._policy.get(key)
++                if chunk is not None and chunk.ref_cnt == 0:
++                    offered_evictable += 1
++            num_storable_keys = max(
++                0,
++                self._get_num_free_chunks()
++                + self._num_evictable_cache_chunks
++                - offered_evictable,
++            )
++            if len(keys_to_store) > num_storable_keys:
++                # Store the lowest token positions, so that the groups stay aligned.
++                order: dict[OffloadKey, tuple[float, int]] = {}
++                for offer_idx, key in enumerate(keys):
++                    if key in order:
++                        continue
++                    position = req_context.get_offload_key_position(key)
++                    order[key] = (
++                        math.inf if position is None else position,
++                        offer_idx,
++                    )
++                keys_by_position = sorted(keys_to_store, key=order.__getitem__)
++                # Retry each group from its first key that does not fit, resident
++                # keys included, as the scheduler offers all of them again.
++                group_cuts: dict[int, tuple[float, int]] = {}
++                for key in keys_by_position[num_storable_keys:]:
++                    group_cuts.setdefault(get_offload_group_idx(key), order[key])
++                keys_to_retry = [
++                    key
++                    for key in dict.fromkeys(keys)
++                    if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
++                    and order[key] >= cut
++                ]
++                retried_keys = set(keys_to_retry)
++                # offer order is kept, so keys_to_store still lines up with the
++                # scheduler's GPU blocks group by group
++                keys_to_store = [k for k in keys_to_store if k not in retried_keys]
++                if not keys_to_store:
++                    return PrepareStoreOutput(
++                        keys_to_store=[],
++                        store_spec=self._get_load_store_spec([], []),
++                        evicted_keys=[],
++                        keys_to_retry=keys_to_retry,
++                    )
++
+         self.allocation_sizes_in_current_batch.append(len(keys_to_store))
+         num_chunks_to_evict = len(keys_to_store) - self._get_num_free_chunks()
+ 
+@@ -352,6 +419,7 @@
+             keys_to_store=keys_to_store,
+             store_spec=store_spec,
+             evicted_keys=to_evict,
++            keys_to_retry=keys_to_retry,  # dsv41 patch 0098
+         )
+ 
+     @override
+--- a/vllm/v1/kv_offload/tiering/manager.py
++++ b/vllm/v1/kv_offload/tiering/manager.py
+@@ -627,9 +627,18 @@
+         """
+         self.primary_tier.complete_load(keys, req_context)
+ 
++    @property
++    def dsv41_partial_store(self) -> bool:
++        """dsv41 patch 0098: the primary tier can trim a store that does not fit."""
++        return bool(getattr(self.primary_tier, "dsv41_partial_store", False))
++
+     @override
+     def prepare_store(
+-        self, keys: Collection[OffloadKey], req_context: ReqContext
++        self,
++        keys: Collection[OffloadKey],
++        req_context: ReqContext,
++        *,
++        dsv41_partial: bool = False,  # dsv41 patch 0098
+     ) -> PrepareStoreOutput | None:
+         """Prepare chunks to be stored from GPU to primary tier.
+ 
+@@ -665,7 +674,12 @@
+         # Cascading of these newly-stored chunks to ALL secondary tiers
+         # happens later in complete_store(), after the GPU→Primary transfer
+         # completes.
+-        primary_result = self.primary_tier.prepare_store(keys, req_context)
++        if dsv41_partial:  # dsv41 patch 0098: store what fits, report the rest
++            primary_result = self.primary_tier.prepare_store(
++                keys, req_context, dsv41_partial=True
++            )
++        else:
++            primary_result = self.primary_tier.prepare_store(keys, req_context)
+ 
+         if primary_result is None:
+             return None
+@@ -678,6 +692,9 @@
+         request_level_tiers = self._req_state[req_context.req_id].request_level_tiers
+         if request_level_tiers:
+             keys_to_store_set = set(primary_result.keys_to_store)
++            # dsv41 patch 0098 (upstream #66719): keys to retry cascade when they
++            # are offered again, so a resident key after the cut cascades once.
++            keys_to_store_set.update(primary_result.keys_to_retry)
+             keys_already_in_primary = tuple(
+                 k for k in keys if k not in keys_to_store_set
+             )
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -684,6 +684,17 @@
+ 
+         self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
+ 
++        # dsv41 patch 0098 (upstream #66719): the compute-store path asks the manager
++        # to store the chunks that fit instead of all-or-nothing. On when the manager
++        # supports it (CPU or tiering manager, VLLM_DSV41_OFFLOAD_PARTIAL not 0).
++        self._dsv41_partial_store = bool(
++            getattr(self.manager, "dsv41_partial_store", False)
++        )
++        logger.info(
++            "dsv41 patch 0098: partial stores into the CPU tier %s",
++            "on" if self._dsv41_partial_store else "off",
++        )
++
+         # dsv41 patch 0081: default max_load_tokens from the CPU tier and the groups
+         self._dsv41_load_cap: int | None = None
+         # dsv41 patch 0084: a hit within a few chunks of the cap counts as cut by it
+@@ -1814,6 +1825,8 @@
+             # Filter out chunks skipped due to sliding window attention / SSM
+             # or unreachable by the load path's alignment constraints.
+             new_offload_keys: list[OffloadKey] = []
++            # dsv41 patch 0098: (config group index, chunk index) of each offered key
++            new_offload_key_chunks: list[tuple[int, int]] = []
+             group_store_ranges: list[tuple[int, int]] = []
+ 
+             reachable_boundaries: tuple[int, ...] = ()
+@@ -1822,8 +1835,8 @@
+                 if req.shared_prefix_boundary:
+                     reachable_boundaries += (req.shared_prefix_boundary,)
+ 
+-            for group_config, group_state in zip(
+-                self.config.kv_group_configs, req_status.group_states
++            for config_group_idx, (group_config, group_state) in enumerate(  # patch 0098
++                zip(self.config.kv_group_configs, req_status.group_states)
+             ):
+                 num_chunks = req_status.storable_chunks(
+                     group_config, group_state, num_offloadable_tokens
+@@ -1935,14 +1948,22 @@
+                     ):
+                         continue
+                     new_offload_keys.append(offload_key)
++                    new_offload_key_chunks.append(  # dsv41 patch 0098
++                        (config_group_idx, abs_chunk_idx)
++                    )
+ 
+             if not new_offload_keys:
+                 req_status.advance_stored_idx(num_offloadable_tokens)
+                 continue
+ 
+-            store_output = self.manager.prepare_store(
+-                new_offload_keys, req_status.req_context
+-            )
++            if self._dsv41_partial_store:  # dsv41 patch 0098: store the chunks that fit
++                store_output = self.manager.prepare_store(
++                    new_offload_keys, req_status.req_context, dsv41_partial=True
++                )
++            else:
++                store_output = self.manager.prepare_store(
++                    new_offload_keys, req_status.req_context
++                )
+             if store_output is None:
+                 self._connector_stats.increase_counter(
+                     _ConnectorMetricName.ALLOCATION_FAILURE
+@@ -1950,8 +1971,35 @@
+                 logger.warning("Request %s: cannot store chunks", req_id)
+                 continue
+ 
++            keys_to_retry = store_output.keys_to_retry  # dsv41 patch 0098
++            if keys_to_retry:
++                self._dsv41_cut_store_ranges(
++                    req_id,
++                    new_offload_keys,
++                    new_offload_key_chunks,
++                    group_store_ranges,
++                    keys_to_retry,
++                    store_output.keys_to_store,
++                )
++                if req.is_finished():
++                    # a finished request is not offered again: the rest is lost
++                    self._connector_stats.increase_counter(
++                        _ConnectorMetricName.ALLOCATION_FAILURE
++                    )
++                    logger.warning("Request %s: cannot store chunks", req_id)
++
+             if not store_output.keys_to_store:
+-                req_status.advance_stored_idx(num_offloadable_tokens)
++                if keys_to_retry:
++                    # dsv41 patch 0098: nothing fit; only the ranges before each
++                    # group's cut are passed, the rest is offered on the next step
++                    for group_state, (_, end_chunk_idx) in zip(
++                        req_status.group_states, group_store_ranges
++                    ):
++                        group_state.next_stored_chunk_idx = max(
++                            group_state.next_stored_chunk_idx, end_chunk_idx
++                        )
++                else:
++                    req_status.advance_stored_idx(num_offloadable_tokens)
+                 continue
+ 
+             keys_to_store = set(store_output.keys_to_store)
+@@ -2054,6 +2102,44 @@
+ 
+         return store_jobs
+ 
++    @staticmethod
++    def _dsv41_cut_store_ranges(
++        req_id: str,
++        offered_keys: list[OffloadKey],
++        offered_key_chunks: list[tuple[int, int]],
++        group_store_ranges: list[tuple[int, int]],
++        keys_to_retry: list[OffloadKey],
++        keys_to_store: list[OffloadKey],
++    ) -> None:
++        """dsv41 patch 0098 (upstream #66719): end each group's store range at its
++        first chunk to retry, so next_stored_chunk_idx passes only the chunks the
++        manager took or already holds, and the rest is offered again next step."""
++        key_chunks = dict(zip(offered_keys, offered_key_chunks))
++        for key in keys_to_retry:
++            where = key_chunks.get(key)
++            if where is None:
++                logger.error("dsv41 patch 0098: request %s: a key to retry was not offered", req_id)
++                continue
++            config_group_idx, chunk_idx = where
++            start_chunk_idx, end_chunk_idx = group_store_ranges[config_group_idx]
++            group_store_ranges[config_group_idx] = (
++                start_chunk_idx,
++                min(end_chunk_idx, chunk_idx),
++            )
++        # The manager's contract (see PrepareStoreOutput.keys_to_retry). A breach
++        # cannot corrupt data (a chunk below a cut that was not stored is a hole
++        # that ends later lookups), so it is logged, not asserted.
++        retried = set(keys_to_retry)
++        if not retried.isdisjoint(keys_to_store) or any(
++            (key in retried) != (chunk_idx >= group_store_ranges[group_idx][1])
++            for key, (group_idx, chunk_idx) in key_chunks.items()
++        ):
++            logger.error(
++                "dsv41 patch 0098: request %s: keys to retry are not each group's "
++                "offered keys from its cut",
++                req_id,
++            )
++
+     def build_connector_meta(
+         self, scheduler_output: SchedulerOutput
+     ) -> KVConnectorMetadata:

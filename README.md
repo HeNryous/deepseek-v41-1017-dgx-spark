@@ -6,6 +6,11 @@ A ready-to-run setup for **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/dee
 **KLD 0.0201** against the native 1017 on sudoingX's KLD panel), a complete vLLM serving image, 1M context, image
 input, tool calling and DSpark speculative decoding. Every number below was measured on this exact setup.
 
+Since 15.12. the same setup (image v38, same flags) also serves **DeepSeek-V4.1-Flash-1214**
+([HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark](https://huggingface.co/HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark),
+KLD 0.0159 on the same panel); see "DeepSeek-V4.1-Flash-1214 (15.12.)" below. Unless a section says otherwise, the
+numbers are for 1017.
+
 ## Hardware
 
 - 2× GB10 (DGX Spark class), 128 GB unified memory each
@@ -52,6 +57,13 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 model-00047-of-00048.safetensor
 
 > ⚠️ Take them from the **1017** repo. The older `deepseek-ai/DeepSeek-V4.1-Flash` has files with the same names and the
 > same sizes but different content.
+
+**Image and release.** The steps above use image `:v24`, the last image of the measurements in "Expected results".
+The newest image is `:v38` (what we run since 02.12.; see "What is in the image" and the dated sections); to use it,
+replace the tag in steps 1 and 4 and set `IMAGE`. `serve/serve_example.sh` reads `IMAGE`, `MODEL_DIR` and `SERVED`
+from the environment: `MODEL_DIR` (the model folder) and `SERVED` (the served model name) select 1017 or 1214. For
+1214 we use `:v38`, the 1214 folder with the two **1214** Engram shards and
+`SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2`; download and numbers are in "DeepSeek-V4.1-Flash-1214 (15.12.)".
 
 The server is ready after ~6 minutes (OpenAI-compatible API on port 8000):
 
@@ -117,7 +129,10 @@ them was A/B-tested against the image before it (cost per decode round within ±
 for v12 as well. Since the night of 21.10. we run image v22 = v12 + patches 0064, 0066, 0067, 0071, 0072, 0073 and
 0074, with the switches listed in "From v12 to v22" below. Since the evening of 22.10. we run image v24 = v22 +
 0075–0081 at max-model-len 1,048,576 with the KV offload across both nodes (see "From v22 to v24"). v6–v11, v13–v21
-and v23 were internal builds and are not published.
+and v23 were internal builds and are not published. The images after v24 are described in their dated sections:
+v29 = v24 + 0084, 0085b, 0074b, v30 = v29 + 0091 and 0090, v32 = v30 + the exllamav3 1.6.4 wheel (all 25.10.),
+v35 = v32 + 0095 + 0096 (15.11.), v36 = v35 + 0097 (16.11.), v37 = v36 + 0098 (28.11.) and v38 = v37 + 0099, which
+we run since 02.12. Published: v29, v30, v32 and v38; the tags between them were internal or test builds.
 
 **Long context, fairness and memory** (image v4i unless noted; the later changes are mainly in decode-time paths, the
 other rows were not re-measured)
@@ -350,11 +365,23 @@ The serving image of the [sudoingX recipe](https://github.com/sudoingX/dgx-spark
 | 0081 | KV offload: per-request load cap from the CPU tier size (a prefix needing more chunks than the CPU tier holds evicted its own promoted chunks and waited forever) and the file tier's I/O threads off the decode cores (`VLLM_DSV41_OFFLOAD_LOAD_FRACTION=0.45`, `VLLM_DSV41_OFFLOAD_IO_CPUS=0-4,10-13`) | **in use** (v24): with a 256 MiB CPU tier (~148K tokens) at most 66,432 tokens per request come from the file tier; a 252K-token prefix: 84.3 s instead of 111.2 s, no hang |
 | 0082 | DSpark round trace for measurements: per verify round and request the window, the chosen depth, the confidence head's values, the drafts, the target's argmax and p_T of each draft, the kept tokens and the round's GPU time; written by rank 0 behind a CUDA event (pinned buffers + writer thread), only while `<prefix>.on` exists (`VLLM_DSV41_SPEC_TRACE=<prefix>`) | off, not in the image; the measurement tool of "Prose decode" below; outputs are the same with it on |
 | 0083 | long-run depth rule: d = argmax (1 + S_d) − λ · ms(d) with λ = the stream's own rate (EMA of tokens kept / table ms), instead of each round's own rate (`VLLM_DSV41_DEPTH_LAMBDA=<alpha>`, depth-file token `lam=`) | off, not in the image: live code −0.4 / −0.5 %, JSON +0.2 / +0.4 % (two runs each, same texts; run-to-run ±0.7 %), simulated over all prose rounds ±0.5 % |
+| 0084 | a prefix larger than the 0081 cap comes back from the KV offload in rounds of up to 66,432 tokens (`VLLM_DSV41_OFFLOAD_ROUNDS=1`); admission control: at most two requests with offload work in flight (`VLLM_DSV41_OFFLOAD_MAX_LOADS`, `VLLM_DSV41_OFFLOAD_ADMIT_WAIT_S`) | **in use** since v29: a 944K-token prefix after a restart in 11.2 s instead of 440 s, KL to a cold compute 0.00001; three 300K reloads at once in 5.3–7.0 s (see "Long prefixes come back from the KV offload in rounds") |
+| 0085b | the allocator's unused cache goes back to the system once the engine has been idle for 5 s after long prefills (`VLLM_DSV41_RELEASE_FILE`, `VLLM_DSV41_RELEASE_TOKENS`) | **in use** since v29 (131072): free memory at idle 5.7 vs 3.9 GiB on the head node, corruption test 0 (same section) |
+| 0074b | background prefill chunks grow while no foreground request is present (`VLLM_DSV41_BG_IDLE_FILE`, a file with the tokens per step) | **in use** since v29 (2048): a lone 300K-token background prefill 225 → 147 s; an interactive request that arrives meanwhile gets its first token after 1.6–2.1 s instead of 0.7 s (same section) |
+| 0090 | three pieces of the sudoingX recipe v2.0 engine (`EXL3_L2PF_ORDER`, `VLLM_SM12X_BMM_STREAMS`, `VLLM_DSPARK_MAIN_PROJ_ROWPAR`) | in v30, off: nothing at 1 stream, −2.5 % at 4 streams (see "Upstream fixes and recipe v2.0 pieces") |
+| 0091 | upstream vLLM fixes backported onto 6e517b15: #59096, #59880, #61174, #63165 + #61000, #59504 | in v30, no switch: T=0 text identical to v29, no speed change (same section) |
+| 0095 | tool-call parser: `<｜DSML｜ tool_calls>` is a second start of a tool block (backport of vLLM #62517) | in v35, no switch: the opener no longer leaks into `content` (see "Parser fix, faster chat rendering, …") |
+| 0096 | chat rendering without quadratic work in tool loops, and a bounded segment token cache in the API server (`VLLM_DSV41_SEGMENT_CACHE_MB`, default 64, 0 = off) | in v35, on by default: prompt and token ids identical to v32; preparing the next step of a 500-turn agent loop (269K tokens) 567 → 20 ms, measured offline (same section) |
+| 0097 | near-tie acceptance of DSpark drafts: a draft token with p ≥ k · max p is accepted without the exact test (`VLLM_DSV41_NEAR_TIE_K`, or per request with `VLLM_DSV41_NEAR_TIE_REQ=1` and `vllm_xargs {"near_tie_k": k}`); not exact at T > 0 | in v36, off by default. k 0.7: +25–29 % decode on thinking text and code, but repetition loops in long agent sessions (17 of 32 replays, exact 3 of 56); **in use for background requests only** (same section) |
+| 0098 | KV offload: when a request's chunks exceed the CPU tier, the chunks that fit are stored and the rest is offered again (backport of vLLM #66719; `VLLM_DSV41_OFFLOAD_PARTIAL`, default on) | in v37, on by default: 68,435 "cannot store chunks" warnings in 24 h before, 0 in the first 10 minutes after; reload of a 298K-token prefix as before (4.2 s, KL 0.00001) (same section) |
+| 0099 | offload admission control (0084): a slot is held only by live offload work, and the 120 s wait limit is checked at every scheduler step (`VLLM_DSV41_ADMIT_FIX`, default on; `VLLM_DSV41_ADMIT_HOLD_S`) | in v38, on by default: after two waiting requests had held both slots for 289 s (same section) |
 | recipe switches | `VLLM_MOE_GATE_FIRST=1` (recipe patch 0018: the router GEMM before the shared-expert fork) and `VLLM_EXL3_MOE_SMOE_SHARED=1` (the shared expert inside the routed-expert kernel as one more pick per token, instead of its own launches); since 21.10. also `EXL3_CPU_PIN=5-9,15-19` (the plugin pins every thread of the vLLM processes to the Cortex-X925 cores) | step 3; `EXL3_CPU_PIN`: with 0064 in step 3 of "From v12 to v22" |
 
-All new switches are off by default; without them the image behaves like v4i. `serve/serve_example.sh` sets the ones we
-use. `docker/Dockerfile` rebuilds the image from a locally built recipe image; `patches/` holds the diffs, each with
-what, why, measurements and switches in its header.
+Up to 0090 all new switches are off by default; without them the image behaves like v4i. The later steps act without
+a switch: 0091 and 0095 are fixes, 0096, 0098 and 0099 are on by default (their switches turn them off); 0097 is off
+by default. `serve/serve_example.sh` sets the switches we used with v24; the settings added since are named in the dated
+sections. `docker/Dockerfile` rebuilds the image from a locally built recipe image (its `docker/files/` are the
+files of v38); `patches/` holds the diffs, each with what, why, measurements and switches in its header.
 
 **Rule for 0031:** keep `long-prefill-token-threshold × (max-num-seqs − 1) < max-num-batched-tokens` (we use
 max-num-batched-tokens / 8 with 8 seqs since 23.10., / 4 with 4 seqs before). vLLM stops throttling once a request is left waiting after a release step
@@ -632,6 +659,254 @@ exllamav3 1.6.0 → 1.6.4 (image `:v32` = v30 + the new wheel, built in the reci
 GEMM/GEMV/MoE kernel sources are unchanged, T=0 text identical 8/8 to v30, 1 stream 55.1 tok/s over 7 runs (v30 55.9 over
 6, same spread), corruption 0. The gain is robustness: a CUDA error inside exllamav3 now raises instead of exit().
 
+## Parser fix, faster chat rendering, near-tie acceptance, offload partial store, slot release (image v38, 15.11.–02.12.)
+
+Five patches on top of v32, all of them Python (0097 adds a branch to the Triton rejection kernel): v35 = v32 + 0095
++ 0096 (15.11.), v36 = v35 + 0097 (16.11.), v37 = v36 + 0098 (28.11.), v38 = v37 + 0099 (02.12.). Published is
+`ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v38`. 0095 has no switch, 0096, 0098 and 0099 are on by default, 0097
+is off by default. A T=0 probe on v37 gave 4 of 4 texts identical to v32.
+
+**0095: the tool-call parser no longer leaks a `<｜DSML｜ tool_calls>` opener (no switch).** Backport of vLLM #62517
+(merged 06.11.). The model sometimes writes V4's wrapper name `tool_calls` with V4.1's spacing. The parser knew only
+`<｜DSML｜ calls>` as the start of a tool block, so that opener went into `content`; the invoke block behind it was
+still parsed. Tested without the engine: the PR's 7 new tests fail on v32 and pass on v35. In our own cases (500
+records, thinking on / off, streamed in pieces and non-streamed) the 360 normal records are identical to v32, and in
+the leak cases the opener never reaches `content`. As upstream: a literally quoted `<｜DSML｜ tool_calls>` in an answer
+is now swallowed as the start of a block, as `<｜DSML｜ calls>` already was.
+
+**0096: chat rendering and tokenizing for long tool loops (`VLLM_DSV41_SEGMENT_CACHE_MB`, default 64, 0 = off).**
+After spark-ds41f PR #973 (open on 15.11.), rewritten for this code; the patch header lists what was taken and
+what was not. Rendering: `find_last_user_index` runs once per request instead of once per rendered message (it was
+quadratic in tool loops), and the conversation is no longer deep-copied twice. Tokenizing: the prompt is cut after
+`<eos>` and before `<User>` / `<Assistant>`, the pieces are tokenized one after another and kept in an LRU per
+tokenizer, bounded by estimated bytes, so a request that continues an earlier conversation tokenizes only its new
+pieces. With 0 the whole prompt is encoded in one call as in v32. The cache lives in the API server process on the
+head node and grows to ~64 MB.
+
+Identity, v32 code against v35 code in one process: 420 conversations (1–500 turns, 0–24 tools, thinking on / off,
+special tokens as text), 34,828 comparisons of prompt string and token ids with the cache cold, warm and off, 27.1M
+tokens, 0 different. Time per request for an agent loop (one user turn, the request ends with a tool result),
+measured without the engine on two throttled CPU cores (ms, v32 → v35):
+
+| | render | render + tokenize, empty cache | next step of the loop | the same request again |
+|---|---|---|---|---|
+| 100 turns (60K tokens) | 12.3 → 2.1 | 110 → 91 | – | 110 → 4.0 |
+| 250 turns (134K) | 49.4 → 4.7 | 253 → 190 | 253 → 10.5 | 253 → 9.2 |
+| 500 turns (269K) | 176.9 → 9.6 | 567 → 336 | 567 → 20.2 | 567 → 17.5 |
+
+With a user turn every 50 steps the next step costs 5.9 / 9.5 / 19.3 ms instead of 98 / 213 / 433, and 92 / 204 / 416
+with the cache off (the render gain alone). These are offline numbers; we did not measure the effect in the serve.
+
+**0097: near-tie acceptance of DSpark drafts (off by default; not exact).** The "typical" rule of
+[rsvbitrix/spark-ds41f-near-tie-acceptance](https://github.com/rsvbitrix/spark-ds41f-near-tie-acceptance), ported
+into the Triton rejection kernel this image verifies with: a draft token x is accepted outright when
+p(x) ≥ k · max p in the processed target distribution (after grammar mask, logits processors, temperature, top-k /
+top-p); otherwise the exact test runs as before. At T > 0 this moves the output distribution towards greedy.
+T = 0 requests and block verification are untouched. `VLLM_DSV41_NEAR_TIE_K=k` (0 < k ≤ 1) sets a level for the
+whole engine; `VLLM_DSV41_NEAR_TIE_REQ=1` lets a request name its own level with `vllm_xargs {"near_tie_k": k}`
+(without that switch the field is ignored). With both unset the kernel compiles to the same PTX code section as in
+v35, and 480 offline comparisons of the switched-off kernel against the v35 kernel showed 0 differences. The
+decision depends only on the target logits row, the draft token and the level, which every TP rank has, so nothing
+is broadcast.
+
+- **Gain.** A first window on 15.11. (T 1.0, thinking on): +25–29 % decode on thinking text and code at k 0.5 and
+  0.7, no loss of quality that we could see, but more 32-gram loops in English thinking text (off 0 of 6, k 0.5
+  2 of 6, k 0.7 1 of 6). A loop test on 16.11. (144 single answers to long prompts) found nothing, and from then on
+  our proxy sent k 0.7 with the requests of all clients.
+- **Caveat: with k 0.7, long interactive agent sessions fell into repetition loops.** Between 29.11. and 03.12. our
+  agent client cut 35 turns because the reasoning had turned into a runaway repetition loop; before 29.11. there
+  were none, also not in the first twelve days with k 0.7. We replayed the request at two real cut-off points (the
+  same request sent again and again):
+
+  | request | k 0.7 | k 0.9 | exact |
+  |---|---|---|---|
+  | agent session at 203,541 tokens | 11 of 22 loop | 1 of 12 | 0 of 26 |
+  | agent session at 95,843 tokens | 6 of 10 | – | 3 of 30 |
+  | together | **17 of 32** | | **3 of 56** |
+
+  A lower reasoning effort (high instead of max) did not help: 5 of 10 with k 0.7, 0 of 10 exact. Our reading: once
+  the reasoning circles around one point, the draft that repeats it is within k of the best token every time and is
+  accepted without a draw, so sampling cannot leave the loop. In both sessions the trigger was a task that came
+  again and again with nothing new to do. The test of 16.11. could not see this: it had single answers, no agent
+  history with tool calls and recurring tasks.
+- **What we run since 03.12.:** `VLLM_DSV41_NEAR_TIE_REQ=1`, and our proxy adds k 0.7 only to background requests
+  (mainly the memory service: JSON extraction, thinking off, T 0.1). Interactive and agent requests are verified
+  exactly again, which costs the agent the gain (172 → 139 characters/s at 3 streams). For the background class we
+  found no harm: of 19,622 memory-service requests with k 0.7 none ran into the length limit (before, without it:
+  39 of 31,860). Eight pairs k 0.7 / exact on a loaded engine gave speed ratios of 1.71 / 1.54 / 1.09 / 1.11 / 1.05 /
+  0.91 / 1.27 / 1.13, median 1.12. k 0.9 is not a safe middle (1 of 12 looped). If you try near-tie, test it on long
+  agent histories, not on single answers.
+
+**0098: the KV offload stores the chunks that fit (`VLLM_DSV41_OFFLOAD_PARTIAL`, default on, 0 = as v36).** Backport
+of vLLM #66719 (merged 22.11.; its issue #66696 is 4× GB10 with this model and the tiering offload), adapted to our
+tree. The scheduler offers all not-yet-stored chunks of a request to the CPU tier in one call. When they were more
+than the tier could take, the CPU manager refused the whole offer, the scheduler logged "cannot store chunks" and
+did not advance, so the same offer came again on every step and the request was never offloaded. On v36 that made
+68,435 warnings in 24 h from 390 requests (up to 1,659 per request; the CPU tier has 1,927 chunks). The likely
+trigger, derived from code and log and not shown on a single request: a long prompt whose prefix was a GPU
+prefix-cache hit (no offload load, so the store cursor stays at 0) and whose chunks are no longer in the CPU tier.
+With the patch the CPU manager stores the lowest token positions that fit and reports the rest, which is offered
+again on the next step. Only the compute-store path asks for a partial store; promotions and boundary hand-offs stay
+all-or-nothing, and 0077, 0081 and 0084 are untouched.
+
+Tests without the engine (the real offload packages, stubs for torch): 18 of 18 own tests, among them the production
+symptom (50 chunks offered to a tier of 24: v36 stores nothing and warns on every step, v37 stores them in three
+steps without a warning); the 9 upstream tests the PR changed pass only with the switch on. In the serve (28.11.):
+no "cannot store chunks" warning in the first 10 minutes. A 297,832-token needle prompt: cold 3/3 codes, first token
+after 130 s; after a restart back from the file tier in 4.2 s (five rounds, 4 × 66,432 + 31,872 tokens), 3/3 codes,
+KL to a fresh compute ≤ 0.00001 (two fresh computes: 0.00002), top-1 8/8. The price is more store work (GPU → CPU
+copies, file writes); we have not measured it on its own.
+
+A trap for tests: `usage.prompt_tokens_details.cached_tokens` reports only the first load round (66,432 tokens), not
+the whole reload. Take the first-token time or the engine log's 0084 lines as evidence.
+
+**0099: admission slots of the KV offload are released from live state (`VLLM_DSV41_ADMIT_FIX`, default on, 0 = as
+v37).** 0084 lets at most two requests have offload work in flight; another request whose next chunk is offloaded
+waits for a slot, for at most 120 s. On 01.12. the engine log showed "in flight: 2 of 2" for five minutes while one
+request ran and eight were deferred: two waiting requests that the scheduler no longer scanned held both slots for
+289 s, and the wait limit did not end it because it was checked only when a waiter was scanned. Now a slot is held
+only by an in-flight load job, by pending 0084 rounds or, while the request is not running, by a deferred lookup
+that was refreshed within `VLLM_DSV41_ADMIT_HOLD_S` (15 s); a hit that was never turned into a load holds nothing.
+The wait limit is enforced at every scheduler step for all waiters. Tests without the engine: 9 of 9, the 0098 tests
+still 18 of 18. By our analysis the patch would not have shortened the stall of 01.12. itself, whose cause was
+outside the admission control; it repairs the bookkeeping and the limit. For scale: in the four days on v37 the log
+had 249 / 33 / 96 / 110 waits for a slot per day and 1 / 0 / 0 / 4 waiters that gave up.
+
+## DeepSeek-V4.1-Flash-1214 (15.12.)
+
+The same recipe, the same image (v38) and the same flags serve the 1214 release; no engine change was needed. Our
+quant: [HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark](https://huggingface.co/HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark)
+(198.8 GB; EXL3 at 2.75 bpw, 87.33 GiB per rank, dense K5 / head K6, native drafter with dense K5 and experts K2),
+served with TP 2, max-model-len 1,048,576 and a KV pool of 2,346,339 tokens (4.5 GiB per rank, see "Tips";
+`serve/serve_example.sh` sets 3.5 GiB). 1214 has the same architecture files as 1017 (`config.json` and
+`tokenizer_config.json` identical, 96,085 tensors with the same names, dtypes and shapes), but no shard shares a
+sha256 with 1017: full download (48 shards, 510 GB), full quantization, nothing reusable. On the two Sparks that
+took 20 h from the start of the download to serving, 14 h 04 min of it the expert encode.
+
+```bash
+hf download HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark --local-dir ~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
+  --local-dir ~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark
+# same path on both nodes, then on the head node (image v38 also in Quick start steps 1 and 4):
+IMAGE=ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v38 SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2 \
+  MODEL_DIR=$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark \
+  HEAD=<head-host> WORKER=<worker-host> bash serve/serve_example.sh
+```
+
+> ⚠️ The two Engram shards (47 and 48, 101.5 GB each) have the same file names and the same sizes as in 1017, and
+> different content. Compare the sha256 (1214: shard 47 `d2f2b00b…14dc7bf`, shard 48 `56f2a0e3…70e9ead`). A size
+> check does not notice old tables; that includes the one in `scripts/download_model.sh`
+> (`REL=1214 bash scripts/download_model.sh` does the two downloads above for 1214).
+
+Download notes (mid-December): hf-xet 1.4.3 went to 0 B/s after three and five minutes on the two nodes; with
+`HF_HUB_DISABLE_XET=1` the normal shards came over plain HTTP. That path of huggingface_hub refuses files over 50 GB,
+which is exactly the two Engram shards. HF serves byte ranges for them (72 MB/s per connection), so a small range
+downloader with resume fetched them in 25 min.
+
+**Distance to the original** (the 254,846-position panel in 199 conversations, the same panel as for 1017):
+
+| | mean KL | p99 | top-1 | NLL quant / native |
+|---|---|---|---|---|
+| 1017, 2.75 bpw | 0.0201 | 0.285 | 95.96 % | 0.4774 / 0.4703 |
+| **1214, 2.75 bpw** | **0.0159** | **0.214** | **96.24 %** | 0.5291 / 0.5242 |
+| 1214, same plan with dense K4 | 0.0182 | 0.239 | 95.90 % | 0.5308 / 0.5242 |
+
+With the identical plan 1214 quantizes better than 1017 in every one of the panel's eight domains (mean KL from
+0.0101 for code to 0.0493 for multilingual; 1017: 0.0125 to 0.0601). For orientation: Avifenesh's 2.8 bpw checkpoint
+measures 0.01462 / 96.43 % on the same panel at 189.67 GiB core weights; with equal weight per domain it is 0.0246
+there and 0.0259 here.
+
+**Speed and memory** (same image, same calls, 1017 measured the day before on the same nodes; these are our own
+acceptance calls, not the test scripts of "Expected results", so compare the two columns with each other only):
+
+| | 1017 | 1214 |
+|---|---|---|
+| prose, 1 stream, T = 1 (3 runs) | 62.5 tok/s | 62.4 tok/s (63.7 / 62.4 / 61.1) |
+| 3 streams, aggregate | 112.7 tok/s | 111.5 tok/s |
+| first token after a 16K prompt | 8.24 s | 7.77 s |
+| DSpark acceptance / tokens per step | 0.38 / 2.25 | 0.36 / 2.18 |
+| structured output (JSON schema) | 100.6 tok/s | 103.5 tok/s |
+| needle at 313.8K tokens (3 codes, T = 0) | 3/3 in 137.0 s, cached re-ask 2.1 s | 3/3 in 135.3 s, cached re-ask 1.3 s |
+| lowest free memory under load, head / worker | 4,033 / 4,316 MiB | 4,273 / 4,847 MiB |
+
+Corruption test (8K–100K): 0 hits. For speed and memory 1214 is a drop-in.
+
+**Two defects of the 1214 weights, reproduced on the quant.** Both are reported on the original weights in the
+model's HF discussions (#26 / #27 short prompts, #21 images). They are not engine bugs and not quantization damage.
+
+- **Very short prompts without thinking.** A bare "hi" (5 prompt tokens): 5 of 5 answers broken at T = 0, 6 of 20 at
+  T = 1. "Be concise." as system prompt + "hi" (9 tokens): 5 of 5 and 8 of 20, two of them with `<ds_safety>` text in
+  the answer. With thinking 1–3 of 10. Typical output: "Hey there! How can\n can I help you today?", stray `#` or
+  `<em>`. From 18 prompt tokens on we saw 0 broken answers in 105 requests (18, 35 and 143 tokens) and 0 in 140
+  "count from 1 to 20" requests (16–61 tokens). A check that only looks for "not empty, no special token" passes all
+  of these (our first judge did), and a health probe that sends a bare "hi" still gets a 200: check yours.
+- **Several solid-colour images in one request.** Single image: 8 of 8 colours right. Four borderless solid-colour
+  images: 7 of 10. The same four with a 1-pixel border: 10 of 10. Four images with content (two-digit numbers on
+  coloured ground): 10 of 10 and 9 of 10 (one empty answer), no mix-up of the order. All 267 vision and aligner
+  tensors in our pack are bit-identical to the official files (sha256 per tensor), so this comes with the weights.
+
+**Tool calling: 1214 bundles more.** tool-eval-bench hardmode (92 scenarios, 184 points, 2 parallel, thinking on) is
+the one place where 1214 did not simply match 1017 for us. Full runs, seed 42:
+
+| | points of 184 |
+|---|---|
+| 1017, effort high, T = 0 | 171, 170 |
+| 1214, effort high, T = 0 | 164, 165, 163 |
+| 1214, effort high, T = 0, `parallel_tool_calls: false` | 166, 165 |
+| 1214, effort high, T = 0, with the rule below | 172, 169 |
+| 1214, effort high, T = 1 | 162, 164 |
+| 1214, effort max, T = 0 | 175, 166 |
+| 1214, effort max, T = 1 | 167, 164 |
+
+At default effort 1214 puts calls into one turn that depend on each other, or that nobody asked for: two searches at
+once where the second should use the first result; a session lookup together with a search that needs the tenant
+from that session (the search then runs unscoped and the answer mentions another tenant's data); a weather call on
+spec. After a tool error it less often tries a second way. It is not the quant (KL is better than 1017 in every
+domain) and not the chat rendering: our engine renders the test conversations character-identical to the 1214
+reference encoder, and the 1017 and 1214 reference encoders render parallel calls the same.
+`parallel_tool_calls: false` does not fix it: it repairs the dependent-call cases and breaks the scenarios that need
+two calls in one turn. Three sentences in the system prompt bring it back to the 1017 numbers at default effort:
+
+```
+Tool use rules:
+1. Put several tool calls into one turn only if none of them needs the result of another one. When a call depends on information you do not have yet (for example the current session, the tenant or a search result), get that information first and make the dependent call in the next turn.
+2. Call only the tools that the task needs.
+3. If a tool fails or returns nothing, try one sensible alternative before you report the problem.
+```
+
+Caveats: two runs, written after we had read the lost scenarios (worded generally, but not blind), and 1017 was never
+measured with the rule.
+
+**How much one run of this benchmark is worth.** 58 of the 92 scenarios scored full points in all 18 full runs of
+1214. About 19 flip from run to run, also at T = 0 (the two effort-max runs at T = 0 are 175 and 166). `--seed` is
+passed to the server, so all T > 0 runs above share one seed. A single run is good for about ±4 points. Both models
+sit near the ceiling here, so this benchmark says something about tool discipline and little about capability.
+
+**Sampling.** To tune the temperature we therefore ran only the 34 scenarios that ever lost a point (68 points),
+five seeds per setting, effort max, 4 requests in parallel, request timeout 300 s (with the default 120 s a few long
+turns would have counted as failures):
+
+| | points of 68 per seed | mean | vs T = 1 |
+|---|---|---|---|
+| T 1.0 / top_p 1.0 (vendor default) | 54 56 54 53 53 | 54.0 | – |
+| T 1.0 / top_p 0.95 | 56 56 52 56 60 | 56.0 | +2.0 |
+| T 0.8 | 59 54 56 56 54 | 55.8 | +1.8 |
+| T 0.6 | 54 59 56 59 59 | 57.4 | +3.4 |
+| T 0.3 | 57 54 53 54 52 | 54.0 | 0.0 |
+| T 0 | 57 57 60 59 53 | 57.2 | +3.2 |
+
+Pooled SD per run 2.2, standard error of a difference 1.4. T 0.6 is 2.4 standard errors above the default, which is
+weak with five comparisons and a curve that is not smooth (T 0.3 equals T 1.0). We took T 0.6 / top_p 1.0 for the
+agent and do not claim more than "no worse than the default". The tenant scenario (TC-92) stays the weak spot at
+every setting: 0.87 of 2 points on average, also with effort max. Related, for vLLM users: #73872 (the DSML parser
+can drop one of several parallel calls, PR #73873 open). We found no leftover DSML in 2,710 scenario runs at 2–4
+parallel requests; with 1214 bundling more it is worth watching.
+
+**Status:** 1214 is our production model since the evening of 15.12. (T 0.6, effort max, same image and flags as
+before). It passes our gates for KL, speed, long context, memory and corruption and our vision and tool-call smoke
+tests. Whether it is the better model for agent work we cannot show on our own tests yet, because they are at the
+ceiling for both models.
+
 ## Tips that helped on GB10
 
 - **Shrink the display reservation headless (ASUS GX10, BIOS 0107.2026.1016).** The UEFI option "Display Reserved
@@ -778,7 +1053,8 @@ quoted e-mail) into the real special token. If you feed untrusted text, insert a
 
 Our patches: Apache-2.0 (`LICENSE`). The image contains vLLM (Apache-2.0), the sudoingX recipe and plugin
 (Apache-2.0, see `NOTICE`), exllamav3 kernels (MIT), TensorFold kernels (Apache-2.0) and the NVIDIA CUDA base image of
-`vllm/vllm-openai` (NVIDIA license terms). The weights are a derivative of DeepSeek-V4.1-Flash-1017 (MIT).
+`vllm/vllm-openai` (NVIDIA license terms). The weights are derivatives of DeepSeek-V4.1-Flash-1017 and
+DeepSeek-V4.1-Flash-1214 (both MIT).
 Thanks to DeepSeek (model and reference code); sudoingX (recipe, quantization pipeline, KLD panel, calibration data,
 decode kernels, launcher, the experimental patch 0022 and the MoE switches we turn on); turboderp (EXL3); ashhart,
 bertholomus and the TensorFold contributors (RDMA ring and its use for decode gathers, L2 prefetch, EXL3 prompt kernels;
@@ -788,4 +1064,7 @@ christopher_owen (DSpark experiments, NCCL `^LL128`, measurement method); Elevat
 logs used above); coolbho3k (the idea of layering prompt lookup on DSpark; 0043 is an independent implementation, no
 code taken); jayleaton (special tokens in user text, `NCCL_CUMEM_ENABLE=0`); Gilesco and 0rand (display reservation as
 device memory, the question that led to 0057); siertum (pointer to DeepSeek's DeepInfer KV formats); see_spot_ruminate
-(X925 clock cap); shayanx45/Elevatormusic (compaction analysis) and the DGX Spark forum.
+(X925 clock cap); shayanx45/Elevatormusic (compaction analysis) and the DGX Spark forum. For image v38: the vLLM
+authors of #62517 and #66719 (backported as 0095 and 0098); spark-ds41f PR #973 (the chat rendering fast path and
+segment cache that 0096 is a port of); rsvbitrix (the near-tie acceptance rule ported in 0097); Avifenesh (the
+2.8 bpw 1214 checkpoint we compare with).

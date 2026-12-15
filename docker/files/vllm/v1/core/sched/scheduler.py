@@ -4,6 +4,12 @@ import os as _dsv41_os
 # dsv41 fairness (18.10.2026): long_prefill_token_threshold + DP-style prefill deferral only for requests with
 # priority >= this (e.g. interactive 0, subagents 5, background jobs 10); 0 = all requests.
 _DSV41_THROTTLE_MIN_PRIO = int(_dsv41_os.environ.get("VLLM_PREFILL_THROTTLE_MIN_PRIO", "0"))
+# dsv41 patch 0084 (23.10.2026, v26e 24.10.): KV offload, load a prefix larger than the per-request cap (0081) in
+# rounds, together with the offloading connector's 0084. Off by default.
+_DSV41_OFFLOAD_ROUNDS = _dsv41_os.environ.get("VLLM_DSV41_OFFLOAD_ROUNDS", "0") == "1"
+# dsv41 patch 0084 v26f: a follow-up lookup with 0 hits after a full round waits up to this long for CPU-tier room
+# (three long reloads at once) before the rounds end and the rest is computed.
+_DSV41_ROUND_ZERO_WAIT_S = float(_dsv41_os.environ.get("VLLM_DSV41_ROUND_ZERO_WAIT_S", "30") or 30)
 # dsv41 patch 0047 (19.10.2026): adaptive verify window. With a dynamic speculation schedule, the next step's draft
 # count k becomes min(schedule[n], max over the step's decode requests of ceil(EMA(accepted drafts) + margin)), at least
 # K_MIN; requests without history (new, prefill) ask for the full schedule. A round that accepted every draft of its
@@ -35,6 +41,18 @@ _DSV41_FG_WAIT_THROTTLE = _dsv41_os.environ.get("VLLM_DSV41_FG_WAIT_THROTTLE", "
 # the price of a slower background prefill in idle time. Only requests at or above VLLM_PREFILL_THROTTLE_MIN_PRIO are
 # capped (0031), so a foreground request alone still uses the whole budget. VLLM_DSV41_BG_LPT_SOLO=1, default off.
 _DSV41_BG_LPT_SOLO = _dsv41_os.environ.get("VLLM_DSV41_BG_LPT_SOLO", "0") == "1"
+# dsv41 patch 0074b (24.10.2026): while NO foreground request (priority below VLLM_PREFILL_THROTTLE_MIN_PRIO) runs or
+# waits, background prefill chunks share VLLM_DSV41_BG_IDLE_TOKENS per step (cap = max(LPT, that // requests)), so a
+# lone background prefill no longer crawls at LPT when nobody waits; with a foreground request present 0074 applies
+# unchanged. VLLM_DSV41_BG_IDLE_FILE (integer, 0 = off) overrides it live, read at most every 2 s. Default off.
+_DSV41_BG_IDLE_TOKENS = int(_dsv41_os.environ.get("VLLM_DSV41_BG_IDLE_TOKENS", "0") or 0)
+_DSV41_BG_IDLE_FILE = _dsv41_os.environ.get("VLLM_DSV41_BG_IDLE_FILE", "")
+# dsv41 patch 0091 (upstream #59880): the spec decode step's extra KV slots are reserved in
+# every KV cache group (base: cdiv(1 + k + lookahead, block_size) once). VLLM_DSV41_SPEC_RESERVE_PER_GROUP=0
+# restores the old count. Default on.
+_DSV41_SPEC_RESERVE_PER_GROUP = (
+    _dsv41_os.environ.get("VLLM_DSV41_SPEC_RESERVE_PER_GROUP", "1").strip() != "0"
+)
 # dsv41 patch 0075 (22.10.2026): the worker skips the decoder replay (layers past the last KV source) of a prefill chunk
 # that trims and leaves more than a window (models/deepseek_v41/replay_skip.py). That is exact only if the next chunk
 # trims too (more than prefix_replay_tokens rows), so a text request with more than a window left never gets a chunk
@@ -406,6 +424,28 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        # dsv41 patch 0091 (upstream #59880): blocks for the spec decode step's extra slots,
+        # summed over the KV cache groups. Mamba managers already account for their
+        # speculative state blocks.
+        _dsv41_spec_step_tokens = (
+            1 + self.num_spec_tokens + self.num_lookahead_tokens
+            if self.num_spec_tokens
+            else 0
+        )
+        self._dsv41_spec_step_blocks = sum(
+            cdiv(_dsv41_spec_step_tokens, manager.block_size)
+            for manager in self.kv_cache_manager.coordinator.single_type_managers
+            if not isinstance(manager.kv_cache_spec, MambaSpec)
+        )
+        if self.num_spec_tokens:
+            logger.info(
+                "dsv41 patch 0091 (#59880): spec decode step reserves %d blocks over %d KV "
+                "cache groups (old count %d, per-group count %s)",
+                self._dsv41_spec_step_blocks,
+                len(self.kv_cache_manager.coordinator.single_type_managers),
+                cdiv(_dsv41_spec_step_tokens, self.block_size),
+                "on" if _DSV41_SPEC_RESERVE_PER_GROUP else "off",
+            )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -696,6 +736,8 @@ class Scheduler(SchedulerInterface):
             for r in self.running
         ) or (_DSV41_FG_WAIT_THROTTLE and _DSV41_THROTTLE_MIN_PRIO > 0 and any(
             r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.waiting
+        ) or any(  # dsv41 0074b (review 24.10.): also foreground requests waiting in kv_holding_waiting
+            r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.kv_holding_waiting
         )))  # dsv41 0073: also while a foreground request WAITS (its admission step then carries no background
         # chunk; before, the in-flight steps each held a ~0.7 s background chunk and the first token took 3-5 s).
         # dsv41 0031c: with a priority floor, throttle while a foreground request runs (decode OR prefill;
@@ -714,6 +756,23 @@ class Scheduler(SchedulerInterface):
             if num_eligible_reqs > 1 or (_DSV41_BG_LPT_SOLO and _DSV41_THROTTLE_MIN_PRIO > 0)  # dsv41 0074
             else 0
         )
+        if (
+            (_DSV41_BG_IDLE_TOKENS or _DSV41_BG_IDLE_FILE)
+            and long_prefill_token_threshold > 0
+            and _DSV41_THROTTLE_MIN_PRIO > 0
+        ):
+            bg_idle = min(self._dsv41_bg_idle_tokens(), input_budget)
+            if (
+                bg_idle > 0
+                and not any(r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.running)
+                and not any(r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.waiting)
+                # review 24.10.: foreground requests loading/holding KV wait in kv_holding_waiting
+                and not any(r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.kv_holding_waiting)
+            ):
+                # dsv41 patch 0074b: nobody in the foreground, background chunks share the idle budget
+                long_prefill_token_threshold = max(
+                    long_prefill_token_threshold, bg_idle // max(num_eligible_reqs, 1)
+                )
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
             # Floor the cap at a fair share of the input budget so it never
             # cuts a request below max_num_batched_tokens / num requests.
@@ -987,6 +1046,9 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            # dsv41 patch 0084 (v26e): lowest priority value of a block holder whose round was
+            # refused in this pass (None = none refused)
+            dsv41_round_refused = None
 
             def skip_request(from_queue: RequestQueue) -> None:
                 request_to_skip = from_queue.pop_request()
@@ -1000,6 +1062,16 @@ class Scheduler(SchedulerInterface):
                 # Requests holding KV blocks are always drained first.
                 request_queue = self.kv_holding_waiting or self.waiting
                 if not request_queue or input_budget <= draft_slots:
+                    break
+                if (
+                    dsv41_round_refused is not None
+                    and request_queue is self.waiting
+                    and request_queue.peek_request().priority >= dsv41_round_refused
+                ):
+                    # dsv41 patch 0084 (v26e): a block holder's round waits for blocks, so no new
+                    # request of the same or a lower priority takes them in this pass (the holders
+                    # behind it were still scanned). A more urgent request still goes ahead (S8:
+                    # strict priority, an interactive request does not wait for a background reload).
                     break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1038,6 +1110,9 @@ class Scheduler(SchedulerInterface):
                 num_external_computed_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
+                # dsv41 patch 0084 (v26e): a follow-up round admitted by _dsv41_round_fit loads up to here
+                dsv41_round_target = None
+                dsv41_round_reserved = 0
                 did_prefix_cache_lookup = False
 
                 # Get already-cached tokens.
@@ -1163,6 +1238,98 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+
+                    # dsv41 patch 0084: next round of a prefix larger than one load.
+                    if getattr(request, "dsv41_load_more", False):
+                        ext_tokens, more_async = (
+                            self.connector.get_num_new_matched_tokens(
+                                request, num_computed_tokens
+                            )
+                        )
+                        if ext_tokens is None:
+                            # promotions from the file tier still in flight
+                            skip_request(request_queue)
+                            continue
+                        if self.prefix_replay_tokens:
+                            ext_tokens -= ext_tokens % self.block_size
+                        if ext_tokens <= 0 and self._dsv41_zero_hit_wait(
+                            request, num_computed_tokens
+                        ):
+                            # v26f: the last round was full, so more prefix was offloaded; 0 hits means the
+                            # CPU tier is busy with other loads. Keep blocks and boundary, look again later.
+                            skip_request(request_queue)
+                            continue
+                        fit = None
+                        if ext_tokens > 0 and more_async:
+                            # v26e: reserve for in-flight prefills that progress on their own
+                            # (running chunks, loads) and for block holders this pass already
+                            # skipped, i.e. ahead of this request. Not for itself (v26b), and
+                            # not for holders behind it: they reserve for it in turn, and two
+                            # reloads reserving for each other would wait for each other forever.
+                            ahead = set(step_skipped_kv_holding)
+                            dsv41_round_reserved = self._spec_decode_step_blocks() + sum(
+                                self._request_remaining_blocks(r)
+                                for r in self._inflight_prefills
+                                if r is not request
+                                and (
+                                    r.status
+                                    in (
+                                        RequestStatus.RUNNING,
+                                        RequestStatus.WAITING_FOR_REMOTE_KVS,
+                                    )
+                                    or r in ahead
+                                )
+                            )
+                            fit = self._dsv41_round_fit(
+                                request,
+                                num_computed_tokens + ext_tokens,
+                                dsv41_round_reserved,
+                            )
+                        if fit is not None and not fit[0]:
+                            # Refused before anything changed: the request keeps its blocks and
+                            # its boundary and waits. Holders behind it still get their turn in
+                            # this pass, new requests do not (dsv41_round_refused).
+                            self._dsv41_log_refused(
+                                request, num_computed_tokens, ext_tokens, fit[1]
+                            )
+                            dsv41_round_refused = (
+                                request.priority
+                                if dsv41_round_refused is None
+                                else min(dsv41_round_refused, request.priority)
+                            )
+                            skip_request(request_queue)
+                            continue
+                        if fit is not None:
+                            if getattr(request, "dsv41_logged", -1) != num_computed_tokens:
+                                request.dsv41_logged = num_computed_tokens
+                                logger.info(
+                                    "dsv41 patch 0084: request %s loads the next round "
+                                    "from %d: +%d tokens (%s)",
+                                    request.request_id,
+                                    num_computed_tokens,
+                                    ext_tokens,
+                                    fit[1],
+                                )
+                            dsv41_round_target = num_computed_tokens + ext_tokens
+                            num_external_computed_tokens = ext_tokens
+                            num_computed_tokens += ext_tokens
+                            load_kv_async = True
+                            self._set_kv_fetch_stage(
+                                request, KV_FETCH_WAITING_TO_START
+                            )
+                        else:
+                            # no further round (short or no hit, or a layout the check does not
+                            # cover): replay the window below the boundary and compute the rest
+                            dsv41_boundary = num_computed_tokens
+                            self._dsv41_clear(request)
+                            num_computed_tokens = self._dsv41_finish_rounds(request)
+                            logger.info(
+                                "dsv41 patch 0084: request %s rounds done at %d, computes "
+                                "from %d",
+                                request.request_id,
+                                dsv41_boundary,
+                                num_computed_tokens,
+                            )
 
                     if self._ec_transfer_pending(request, num_computed_tokens):
                         skip_request(request_queue)
@@ -1319,7 +1486,13 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
-                if load_kv_async:
+                if load_kv_async and dsv41_round_target is not None:
+                    # dsv41 patch 0084 (v26e): a follow-up round _dsv41_round_fit admitted. Release
+                    # the blocks below its window and pad with nulls, as a first-time allocation of
+                    # these tokens holds them; allocate_slots below keeps the full-ISL gate.
+                    reserved_blocks = dsv41_round_reserved
+                    self._dsv41_prepare_round(request, dsv41_round_target)
+                elif load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
@@ -1347,6 +1520,18 @@ class Scheduler(SchedulerInterface):
                     has_scheduled_reqs=bool(self.running),
                 )
 
+                if new_blocks is None and dsv41_round_target is not None:
+                    # dsv41 patch 0084 (v26e): ruled out by _dsv41_round_fit. The blocks below the
+                    # round's window are already released, so a replay from the old boundary would
+                    # read null blocks: start the request over instead.
+                    logger.error(
+                        "dsv41 patch 0084: request %s got no slots for its admitted round "
+                        "from %d; starting it over",
+                        request.request_id,
+                        request.num_computed_tokens,
+                    )
+                    self._dsv41_reset_request(request, request_queue)
+                    continue
                 if new_blocks is None:
                     # The request cannot be scheduled.
 
@@ -1405,9 +1590,10 @@ class Scheduler(SchedulerInterface):
                     if self.needs_kv_cache_zeroing:
                         # Skip zeroing of the blocks the async load will
                         # overwrite; the zeroing could race the write.
+                        # dsv41 patch 0091 (upstream #59504): only the groups the load writes
                         self._skip_zero_block_ids.update(
-                            self.kv_cache_manager.get_zeroing_block_ids_in_range(
-                                request_id,
+                            self._dsv41_zeroing_block_ids_in_range(
+                                request,
                                 num_new_local_computed_tokens,
                                 num_computed_tokens,
                             )
@@ -1691,6 +1877,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        if _DSV41_OFFLOAD_ROUNDS:
+            self._dsv41_clear(request)  # dsv41 patch 0084 (v26e)
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -3173,12 +3361,31 @@ class Scheduler(SchedulerInterface):
             )
         return delay_free or partial_tail_delay, kv_xfer_params
 
+    def _dsv41_bg_idle_tokens(self) -> int:
+        """dsv41 patch 0074b: the idle budget for background chunks (VLLM_DSV41_BG_IDLE_FILE read at most
+        every 2 s, else VLLM_DSV41_BG_IDLE_TOKENS)."""
+        if not _DSV41_BG_IDLE_FILE:
+            return _DSV41_BG_IDLE_TOKENS
+        now = time.monotonic()
+        if now - getattr(self, "_dsv41_bg_idle_read", -10.0) >= 2.0:
+            self._dsv41_bg_idle_read = now
+            try:
+                with open(_DSV41_BG_IDLE_FILE) as f:
+                    self._dsv41_bg_idle_val = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                self._dsv41_bg_idle_val = _DSV41_BG_IDLE_TOKENS
+        return getattr(self, "_dsv41_bg_idle_val", _DSV41_BG_IDLE_TOKENS)
+
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
+        num_tokens = full_num_tokens
+        if _DSV41_SPEC_RESERVE_PER_GROUP and self.num_spec_tokens:
+            # dsv41 patch 0091 (upstream #59880): each group counts the step's slots itself
+            num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
         num_blocks = self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=full_num_tokens,
+            num_tokens=num_tokens,
             new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
             num_encoder_tokens=0,
             total_computed_tokens=request.num_computed_tokens,
@@ -3187,6 +3394,8 @@ class Scheduler(SchedulerInterface):
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
         )
+        if _DSV41_SPEC_RESERVE_PER_GROUP:
+            return num_blocks  # dsv41 patch 0091 (upstream #59880)
         return num_blocks + self._spec_decode_step_blocks()
 
     def _spec_decode_step_blocks(self) -> int:
@@ -3196,11 +3405,56 @@ class Scheduler(SchedulerInterface):
         full sequence + the spec decode step, otherwise request cannot be
         able to run after the async_load if we are out of kv blocks.
         """
+        if _DSV41_SPEC_RESERVE_PER_GROUP:
+            # dsv41 patch 0091 (upstream #59880): per KV cache group (__init__); also used by
+            # the 0084 follow-up rounds (dsv41_round_reserved)
+            return self._dsv41_spec_step_blocks
         if not self.num_spec_tokens:
             return 0
         return cdiv(
             1 + self.num_spec_tokens + self.num_lookahead_tokens, self.block_size
         )
+
+    def _dsv41_zeroing_block_ids_in_range(
+        self, request: Request, start_token: int, end_token: int
+    ) -> list[int]:
+        """dsv41 patch 0091 (upstream #59504): the request's block ids covering
+        [start_token, end_token) in the groups whose new blocks the worker zeroes AND
+        that the connector's async load writes. Base took every zeroed group, so blocks of
+        groups the load does not write (for us the bounded-replay SWA groups) kept stale
+        bytes. Upstream skips recording them at allocation (record_for_zeroing); this
+        filters the same blocks here, without touching the KV cache manager files."""
+        fn = getattr(self.connector, "get_loaded_kv_cache_group_ids", None)
+        loaded = set(
+            fn(request)
+            if callable(fn)
+            else self.kv_cache_config.prefix_cacheable_group_ids
+        )
+        if not getattr(self, "_dsv41_zero_logged", False):
+            self._dsv41_zero_logged = True
+            logger.info(
+                "dsv41 patch 0091 (#59504): async KV loads exempt groups %s from zeroing "
+                "(zeroed groups: %s)",
+                sorted(loaded),
+                [
+                    i
+                    for i, m in enumerate(
+                        self.kv_cache_manager.coordinator.single_type_managers
+                    )
+                    if m.records_new_block_ids
+                ],
+            )
+        ids: list[int] = []
+        for gid, mgr in enumerate(
+            self.kv_cache_manager.coordinator.single_type_managers
+        ):
+            if gid not in loaded or not mgr.records_new_block_ids:
+                continue
+            start_idx = start_token // mgr.block_size
+            end_idx = cdiv(end_token, mgr.block_size)
+            blocks = mgr.req_to_blocks.get(request.request_id, ())
+            ids.extend(blk.block_id for blk in blocks[start_idx:end_idx])
+        return ids
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
         kv_fetch_stages = self._kv_fetch_stages
@@ -3232,6 +3486,228 @@ class Scheduler(SchedulerInterface):
         request.replay_start = num_hit_tokens - num_replay_tokens
         return num_replay_tokens
 
+    def _dsv41_wants_more(self, request: Request) -> bool:
+        """dsv41 patch 0084: ask the offloading connector's scheduler side whether the
+        request's last load was cut by the per-request cap with more prompt left."""
+        if not _DSV41_OFFLOAD_ROUNDS or self.connector is None:
+            return False
+        side = getattr(self.connector, "connector_scheduler", None)
+        fn = getattr(side, "dsv41_wants_more", None)
+        return bool(fn(request)) if callable(fn) else False
+
+    def _dsv41_finish_rounds(self, request: Request) -> int:
+        """dsv41 patch 0084: no further round. Apply what _update_waiting_for_remote_kv
+        skipped for the rounds (SWA bounded replay, or the recompute of the last token of a
+        full hit) and return the computed tokens. The sliding-window blocks of the replayed
+        window are the ones the last round allocated (_dsv41_prepare_round keeps them)."""
+        num_replay_tokens = self._mark_prefix_replay(request, request.num_computed_tokens)
+        if num_replay_tokens > 0:
+            request.num_computed_tokens -= num_replay_tokens
+        elif request.num_computed_tokens == request.num_tokens:
+            request.num_computed_tokens = request.num_tokens - 1
+        return request.num_computed_tokens
+
+    @staticmethod
+    def _dsv41_zero_hit_wait(request: Request, pos: int) -> bool:
+        """dsv41 patch 0084 v26f: True while a follow-up lookup with 0 hits at `pos` should be retried (at most
+        _DSV41_ROUND_ZERO_WAIT_S seconds per boundary), False when the rounds should end."""
+        now = time.monotonic()
+        if getattr(request, "dsv41_zero_pos", -1) != pos:
+            request.dsv41_zero_pos = pos
+            request.dsv41_zero_since = now
+            logger.info(
+                "dsv41 patch 0084: request %s found 0 hits from %d after a full round; CPU tier busy, "
+                "retrying for up to %.0f s",
+                request.request_id, pos, _DSV41_ROUND_ZERO_WAIT_S,
+            )
+            return True
+        if now - request.dsv41_zero_since < _DSV41_ROUND_ZERO_WAIT_S:
+            return True
+        logger.warning(
+            "dsv41 patch 0084: request %s still 0 hits from %d after %.0f s; ending the rounds",
+            request.request_id, pos, now - request.dsv41_zero_since,
+        )
+        return False
+
+    @staticmethod
+    def _dsv41_clear(request: Request) -> None:
+        """dsv41 patch 0084 (v26e): forget a request's rounds (last round done, load failed,
+        preempted, started over)."""
+        request.dsv41_load_more = False
+        request.dsv41_logged = -1
+        request.dsv41_refused_pos = -1
+        request.dsv41_zero_pos = -1  # v26f
+
+    def _dsv41_round_fit(
+        self, request: Request, target: int, reserved: int
+    ) -> tuple[bool, str] | None:
+        """dsv41 patch 0084 (v26e): whether the round loading [num_computed_tokens, target)
+        gets its slots, without changing anything.
+
+        Mirrors allocate_slots as it runs after _dsv41_prepare_round: remove_skipped_blocks
+        frees the non-null run below each manager's skip boundary (read backwards, as
+        _remove_blocks_in_range does; a block returns to the pool only at ref_cnt 0), the
+        block table is padded with nulls up to the target's skip boundary, and a request the
+        manager already tracks takes the fast path of get_num_blocks_to_allocate: the blocks
+        between the padded length and the target (step check, against free - reserved) or the
+        full sequence capped by the admission cap (full-ISL gate, against free). Both checks
+        add the watermark as allocate_slots does. Returns (fits, numbers for the log), or
+        None if a manager is not one this mirror covers (the caller then ends the rounds).
+        """
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            CircularBufferManager,
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
+        rid = request.request_id
+        pool = self.kv_cache_manager.block_pool
+        full_tokens = min(request.num_tokens, self.max_model_len)
+        step_tokens = min(target, self.max_model_len)
+        processed = max(0, step_tokens - request.num_in_flight_tokens)
+        need_full = need_step = released = 0
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            if isinstance(manager, CircularBufferManager):
+                # one ring block for the request's lifetime, claimed by its first round
+                n = manager.get_num_blocks_to_allocate(
+                    rid,
+                    step_tokens,
+                    (),
+                    step_tokens,
+                    request.num_computed_tokens,
+                    step_tokens,
+                )
+                need_full += n
+                need_step += n
+                continue
+            if (
+                type(manager) not in (FullAttentionManager, SlidingWindowManager)
+                or rid not in manager.num_cached_block
+            ):
+                if not getattr(self, "_dsv41_fit_warned", False):
+                    self._dsv41_fit_warned = True
+                    logger.warning(
+                        "dsv41 patch 0084: KV cache manager %s (tracks %s: %s) is not "
+                        "covered by the round check; prefixes over the load cap are "
+                        "computed after the first load instead",
+                        type(manager).__name__,
+                        rid,
+                        rid in manager.num_cached_block,
+                    )
+                return None
+            blocks = manager.req_to_blocks.get(rid, ())
+            first_kept = manager.get_num_skipped_tokens(processed) // manager.block_size
+            for i in range(min(first_kept, len(blocks)) - 1, -1, -1):
+                block = blocks[i]
+                if block.is_null:
+                    break
+                if block.ref_cnt == 1 and (block.pool is None or block.pool is pool):
+                    released += 1
+            held = max(
+                len(blocks),
+                manager.get_num_skipped_tokens(step_tokens) // manager.block_size,
+            )
+            full_blocks = cdiv(full_tokens, manager.block_size)
+            if manager.max_admission_blocks_per_request is not None:
+                full_blocks = min(full_blocks, manager.max_admission_blocks_per_request)
+            need_full += max(full_blocks - held, 0)
+            need_step += max(cdiv(step_tokens, manager.block_size) - held, 0)
+        watermark = (
+            self.kv_cache_manager.watermark_blocks
+            if self.running
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            else 0
+        )
+        free = pool.get_num_free_blocks() + released
+        fits = need_step + watermark <= free - reserved and (
+            not self.scheduler_reserve_full_isl or need_full + watermark <= free
+        )
+        return fits, (
+            "free %d incl. %d released, reserved %d, watermark %d, round needs %d, "
+            "full sequence needs %d, full_isl_gate %s"
+            % (
+                free,
+                released,
+                reserved,
+                watermark,
+                need_step,
+                need_full,
+                self.scheduler_reserve_full_isl,
+            )
+        )
+
+    def _dsv41_prepare_round(self, request: Request, target: int) -> None:
+        """dsv41 patch 0084 (v26e): before allocating a round that _dsv41_round_fit
+        admitted, free the blocks below the round's window (the window of the old boundary
+        included) and pad the block tables with nulls up to the new window, the layout
+        add_local_computed_blocks gives a first-time allocation of `target` tokens. The round
+        then allocates only the window for sliding-window groups; v26d allocated the whole
+        round there and kept it through the next full-ISL check, which then never passed."""
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
+        rid = request.request_id
+        self.kv_cache_manager.remove_skipped_blocks(
+            rid,
+            max(0, target - request.num_in_flight_tokens),
+            num_prompt_tokens=request.num_prompt_tokens,
+        )
+        null_block = self.kv_cache_manager.block_pool.null_block
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            if isinstance(manager, CircularBufferManager):
+                continue
+            blocks = manager.req_to_blocks.get(rid)
+            if blocks is None:
+                continue
+            first_kept = manager.get_num_skipped_tokens(target) // manager.block_size
+            if len(blocks) < first_kept:
+                blocks.extend([null_block] * (first_kept - len(blocks)))
+
+    def _dsv41_log_refused(
+        self, request: Request, pos: int, ext_tokens: int, detail: str
+    ) -> None:
+        """dsv41 patch 0084 (v26e): log a refused round once per boundary, then a warning
+        every 60 s while it stays refused (a silent wait looked like a hang on 24.10.)."""
+        now = time.monotonic()
+        if getattr(request, "dsv41_refused_pos", -1) != pos:
+            request.dsv41_refused_pos = pos
+            request.dsv41_refused_since = now
+            request.dsv41_refused_logged = now
+            logger.info(
+                "dsv41 patch 0084: round of request %s from %d (+%d tokens) waits for "
+                "blocks: %s",
+                request.request_id,
+                pos,
+                ext_tokens,
+                detail,
+            )
+        elif now - request.dsv41_refused_logged >= 60.0:
+            request.dsv41_refused_logged = now
+            logger.warning(
+                "dsv41 patch 0084: round of request %s from %d still waits after %.0f s: %s",
+                request.request_id,
+                pos,
+                now - request.dsv41_refused_since,
+                detail,
+            )
+
+    def _dsv41_reset_request(
+        self, request: Request, request_queue: RequestQueue
+    ) -> None:
+        """dsv41 patch 0084 (v26e): start over a request whose blocks below the round's
+        window were released for a round that then got no slots (_dsv41_round_fit rules
+        this out). Free its blocks (the full-attention ones stay in the prefix cache), forget
+        the rounds and queue it as a new request at the front."""
+        popped = request_queue.pop_request()
+        assert popped is request
+        self.deferred_waiting.discard(request)
+        self._inflight_prefills.discard(request)
+        self._set_kv_fetch_stage(request, None)
+        self._free_request_blocks(request)
+        self.encoder_cache_manager.free(request)
+        request.num_computed_tokens = 0
+        self._dsv41_clear(request)
+        self.waiting.prepend_request(request)
+
     def _update_waiting_for_remote_kv(self, request: Request) -> None:
         """KV Connector: update request state after async recv is finished.
 
@@ -3240,6 +3716,7 @@ class Scheduler(SchedulerInterface):
         WAITING_FOR_REMOTE_KV.
         """
         assert self.connector is not None
+        failed = request.request_id in self.failed_recving_kv_req_ids  # dsv41 patch 0084
 
         if request.request_id in self.failed_recving_kv_req_ids:
             # Request had KV load failures; num_computed_tokens was already
@@ -3267,6 +3744,16 @@ class Scheduler(SchedulerInterface):
             # This will cache the blocks iff caching is enabled.
             self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 
+        if _DSV41_OFFLOAD_ROUNDS:
+            # dsv41 patch 0084: more of the prefix waits in the offload tiers than this load
+            # took. Keep the exact (chunk-aligned) boundary, no replay yet: the next round is
+            # looked up from here when the request is scheduled again. A failed load (blocks
+            # freed, count reset to 0 for multi-group layouts) or the last round ends the rounds.
+            if not failed and self._dsv41_wants_more(request):
+                request.dsv41_load_more = True
+                self.finished_recving_kv_req_ids.remove(request.request_id)
+                return
+            self._dsv41_clear(request)
         # SWA bounded replay recomputes the tail of the hit, which covers the
         # last token; otherwise a full prompt hit re-computes that token so the
         # next one can be sampled.

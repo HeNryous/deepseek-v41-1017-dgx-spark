@@ -35,7 +35,7 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -116,14 +116,53 @@ class DSparkDeepseekV4Model(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
-        self.main_proj = ReplicatedLinear(
-            config.hidden_size * len(self.target_layer_ids),
-            config.hidden_size,
-            bias=False,
-            return_bias=False,
-            quant_config=vllm_config.quant_config,
-            prefix=maybe_prefix(prefix, "main_proj"),
+        # dsv41 patch 0090 (recipe v2.0 patch 0030): VLLM_DSPARK_MAIN_PROJ_ROWPAR=1 makes main_proj row-parallel
+        # over the concatenated target taps: each rank multiplies its share of the taps by the matching input rows
+        # (half the weight bytes a rank at TP=2) and one all-reduce sums the partials; replicated otherwise (= v29).
+        # Our pack stores main_proj as EXL3 K5 (exl3_moe.dense.drafter.main_proj): the plugin cuts a row-parallel
+        # EXL3 matrix at whole 128-wide Hadamard blocks (dense.rank_cut), so the split must keep 128-column blocks
+        # (also covers an MXFP8 main_proj's 32-column scale blocks, the recipe's case). Drafter-only, rounding
+        # class: each rank's partial is rounded to bf16 before the sum; target outputs are untouched.
+        main_in = config.hidden_size * len(self.target_layer_ids)
+        tp_size = get_tensor_model_parallel_world_size()
+        want_rowpar = os.environ.get("VLLM_DSPARK_MAIN_PROJ_ROWPAR", "0") == "1"
+        self.main_proj_rowpar = (
+            want_rowpar
+            and tp_size > 1
+            and not self.use_sequence_parallel
+            and main_in % (128 * tp_size) == 0
         )
+        if want_rowpar and not self.main_proj_rowpar:
+            logger.warning(
+                "VLLM_DSPARK_MAIN_PROJ_ROWPAR=1 needs TP > 1 without sequence "
+                "parallelism and a 128-column-block input split; main_proj stays "
+                "replicated"
+            )
+        if self.main_proj_rowpar:
+            self.main_proj = RowParallelLinear(
+                main_in,
+                config.hidden_size,
+                bias=False,
+                input_is_parallel=False,
+                reduce_results=True,
+                return_bias=False,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "main_proj"),
+            )
+            logger.info(
+                "DSpark main_proj row-parallel over %d ranks "
+                "(VLLM_DSPARK_MAIN_PROJ_ROWPAR=1, patch 0090)",
+                tp_size,
+            )
+        else:
+            self.main_proj = ReplicatedLinear(
+                config.hidden_size * len(self.target_layer_ids),
+                config.hidden_size,
+                bias=False,
+                return_bias=False,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "main_proj"),
+            )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.topk_indices_buffer = torch.empty(

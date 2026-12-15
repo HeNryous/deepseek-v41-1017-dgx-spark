@@ -1,0 +1,40 @@
+dsv41 patch 0095: DeepSeek V4.1 tool-call parser, do not leak a "<｜DSML｜ tool_calls>" opener into content
+
+Backport of upstream vLLM PR #62517 (merged 2026-11-06, merge commit 0f0172d90329d0dc3d867c0881d156f25c16b8bf).
+The model sometimes writes V4's wrapper name "tool_calls" with V4.1's spacing. v32 knows only "<｜DSML｜ calls>" as
+TOOL_START, so the opener went into `content` (the invoke block behind it was still parsed). The variant is added to
+the text terminals only; token_id_terminals keep the single spelling (as upstream).
+Not taken from upstream: `turn_boundary_tokens=DEEPSEEK_TURN_BOUNDARY_TOKENS` (context line of a later upstream
+change, not in this fork).
+Base: image dsv41-serve:v32 (vLLM 0.31.1.dev0+g6e517b15.dsv41gb10). Always on, Python only.
+Tests (offline, without the engine): the 7 new upstream tests of the PR fail on v32 and pass with this patch; own
+parser cases (500 records: thinking on/off, streamed in pieces and non-streamed): the 360 normal records are
+identical to v32, in the leak cases the opener never reaches `content`.
+---
+diff --git a/vllm/parser/deepseek_v41.py b/vllm/parser/deepseek_v41.py
+--- a/vllm/parser/deepseek_v41.py
++++ b/vllm/parser/deepseek_v41.py
+@@ -14,6 +14,8 @@
+ from vllm.parser.engine.parser_engine_config import ParserEngineConfig
+ 
+ DSML_TOOL_START = "<｜DSML｜ calls>"
++# dsv41 patch 0095 (upstream vLLM #62517): V4's ``tool_calls`` wrapper name with V4.1's spacing (#62051).
++DSML_TOOL_START_VARIANTS: tuple[str, ...] = ("<｜DSML｜ tool_calls>",)
+ DSML_TOOL_END = "</｜DSML｜ calls>"
+ DSML_INVOKE_PREFIX = '<｜DSML｜ invoke name="'
+ DSML_INVOKE_END = "</｜DSML｜ invoke>"
+@@ -37,7 +39,13 @@
+     return replace(
+         config,
+         name="deepseek_v41",
+-        terminals={**config.terminals, **terminal_overrides},
++        terminals={
++            **config.terminals,
++            **terminal_overrides,
++            # terminal_overrides keeps a single TOOL_START spelling because
++            # token_id_terminals below reuses it; add the variants only here.
++            "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
++        },
+         token_id_terminals={
+             key: terminal_overrides.get(key, value)
+             for key, value in config.token_id_terminals.items()

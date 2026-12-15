@@ -109,6 +109,19 @@ HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
 
+# dsv41 patch 0085b: when the engine core goes idle after work, ask the workers to give back the allocator cache
+# (they decide by their prefill-token count, VLLM_DSV41_RELEASE_TOKENS / VLLM_DSV41_RELEASE_FILE). Off by default.
+def _dsv41_int_env(name: str) -> int:
+    try:
+        return int(os.environ.get(name, "0").strip() or 0)
+    except ValueError:
+        return 0
+_DSV41_RELEASE_IDLE = _dsv41_int_env("VLLM_DSV41_RELEASE_TOKENS") > 0 or bool(
+    os.environ.get("VLLM_DSV41_RELEASE_FILE", "")
+)
+# release only after this many seconds without a new request (Hermes tool loops send the next one within seconds)
+_DSV41_RELEASE_GRACE_S = float(os.environ.get("VLLM_DSV41_RELEASE_GRACE_S", "5") or 5)
+
 
 class EngineCore:
     """Inner loop of vLLM's Engine."""
@@ -1512,6 +1525,21 @@ class EngineCoreProc(EngineCore):
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
             if self.input_queue.empty():
+                if (
+                    _DSV41_RELEASE_IDLE
+                    and self.process_input_queue_block
+                    and getattr(self, "_dsv41_steps_since_release", 0)
+                ):
+                    # dsv41 patch 0085b: idle after work, nothing in flight. Release only if no request
+                    # arrives within the grace period (review 24.10.: not at the first idle instant).
+                    try:
+                        req = self.input_queue.get(timeout=_DSV41_RELEASE_GRACE_S)
+                    except queue.Empty:
+                        self._dsv41_steps_since_release = 0
+                        self._dsv41_idle_release()
+                    else:
+                        self._handle_client_request(*req)
+                        continue
                 # Drain aborts queue; all aborts are also processed via input_queue.
                 with self.aborts_queue.mutex:
                     self.aborts_queue.queue.clear()
@@ -1539,6 +1567,8 @@ class EngineCoreProc(EngineCore):
         """Called only when there are unfinished local requests."""
         # Step the engine core.
         outputs, model_executed = self.step_fn()
+        if _DSV41_RELEASE_IDLE and model_executed:
+            self._dsv41_steps_since_release = getattr(self, "_dsv41_steps_since_release", 0) + 1  # 0085b
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
@@ -1552,6 +1582,12 @@ class EngineCoreProc(EngineCore):
             time.sleep(0.001)
 
         return model_executed
+
+    def _dsv41_idle_release(self) -> None:
+        """dsv41 patch 0085b: the engine is idle (no request, no batch in flight): let every rank give back
+        its allocator cache if enough prefill ran since its last release. The worker method never raises;
+        an error here would mean the ranks are out of step, so it is not swallowed (review 24.10.)."""
+        self.model_executor.collective_rpc("dsv41_release_if_due")
 
     def _notify_idle_state_callbacks(self) -> None:
         while self._idle_state_callbacks:

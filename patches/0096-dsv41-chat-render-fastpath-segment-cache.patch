@@ -1,0 +1,363 @@
+dsv41 patch 0096: DeepSeek V4.1 chat rendering fast path + bounded segment token cache
+
+Port of spark-ds41f PR #973 (christopherowen/spark-ds41f, open, head fed91173461f5e04a1c1db0dae480f6ca6c72583,
+inner patch 0762) to the code of image dsv41-serve:v32. Output (prompt string and token ids) is identical to v32.
+Taken:
+- encode_messages: find_last_user_index once per request instead of once per rendered message (was quadratic in
+  tool loops), parts joined once.
+- _normalize_messages / merge_tool_messages: shallow copies instead of deepcopy of the whole conversation
+  (twice). Different from the PR: a list-valued user `content` is copied too (this fork's merge_tool_messages uses
+  it as content_blocks; without the copy the caller's list would be extended).
+- segment token cache, rewritten: the prompt is cut after <eos> and before <User>/<Assistant>, pieces are
+  tokenized one after another on the calling thread and kept in a thread-safe LRU that is bounded by estimated
+  bytes (VLLM_DSV41_SEGMENT_CACHE_MB, default 64, 0 = off = whole-prompt encode as in v32). The cache belongs to
+  one tokenizer object (the PR keyed a module-level cache by vocabulary size), ids are resolved before eviction
+  (the PR could raise KeyError when an eviction removed a piece of the running request), the conditions for
+  piecewise == whole are checked on the tokenizer at start incl. a self-check, else the v32 path is used.
+Not taken: encode_batch (extra threads next to the engine, effect not measurable offline), the control-spelling
+trie regex and order_tool_results changes (that code is not in this fork), the chat_utils.py fast path (outside
+the two files, ~3 ms at 500 turns in the PR's own numbers), the sort_tool_results_by_call_order shortcut (no gain).
+Tests (offline, without the engine): identity test, v32 code against this code in one process: 420 conversations
+(1-500 turns, 0-24 tools), 34,828 comparisons of prompt string and token ids (cache cold / warm / off), 0 different.
+---
+diff --git a/vllm/tokenizers/deepseek_v41.py b/vllm/tokenizers/deepseek_v41.py
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -2,6 +2,12 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import copy
++import json
++import os
++import re
++import threading
++from array import array
++from collections import OrderedDict
+ from typing import Any
+ 
+ from transformers import TokenizersBackend
+@@ -9,18 +15,168 @@
+ from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+ 
+ from .deepseek_v41_encoding import (
++    ASSISTANT_SP_TOKEN,
+     IMAGE_PLACEHOLDER,
+     REASONING_EFFORT_MAPPINGS,
++    USER_SP_TOKEN,
+     encode_messages,
++    eos_token,
+ )
+ from .hf import HfTokenizer, get_cached_tokenizer
+ from .protocol import TokenizerLike
+ 
++# --- dsv41 patch 0096 (after spark-ds41f #973): segment token cache -------------------------------
++# The rendered prompt is cut immediately after every <eos> and immediately before every <User> /
++# <Assistant> spelling; each piece is tokenized on its own and the ids are concatenated. This gives
++# the same ids as tokenizing the whole prompt if (checked once per tokenizer in _segments_safe):
++#   - the three delimiters are added tokens, no added token contains "<" after its first character and
++#     none has a delimiter as a proper prefix -> no added-token match can start before a cut and end
++#     after it, and the match at a delimiter is the delimiter itself;
++#   - no added token has lstrip/rstrip/single_word -> a match never depends on or consumes its neighbours;
++#   - the normalizer is empty and the pre-tokenizer/model are applied per text section between added
++#     tokens (no Metaspace / prefix space, BPE without dropout) -> a cut at an added token changes no section;
++#   - no truncation/padding is configured.
++# If any condition fails, or VLLM_DSV41_SEGMENT_CACHE_MB=0, the v32 path (one encode of the whole
++# prompt) is used. Pieces are encoded one after another on the calling thread (no encode_batch, no
++# additional threads). The cache is an LRU bounded by an upper estimate of its memory (4 bytes per
++# character + 4 bytes per token + 160 bytes per entry); a piece above a quarter of the budget is not kept.
++_SEGMENT_CACHE_ENV = "VLLM_DSV41_SEGMENT_CACHE_MB"
++_SEGMENT_CACHE_DEFAULT_MB = 64
++_SEGMENT_CUT_RE = re.compile(
++    "|".join(re.escape(t) for t in (eos_token, USER_SP_TOKEN, ASSISTANT_SP_TOKEN))
++)
++
++
++def _segment_cache_budget() -> int:
++    """Cache budget in bytes; 0 switches the segment path off."""
++    raw = os.environ.get(_SEGMENT_CACHE_ENV, "")
++    try:
++        mb = float(raw) if raw.strip() else float(_SEGMENT_CACHE_DEFAULT_MB)
++    except ValueError:
++        mb = float(_SEGMENT_CACHE_DEFAULT_MB)
++    if not (0 < mb <= 4096):
++        return 0
++    return int(mb * 1024 * 1024)
++
++
++def _split_prompt_segments(prompt: str) -> list[str]:
++    """Pieces of ``prompt`` (concatenation == prompt), cut after <eos> and before <User>/<Assistant>."""
++    cuts = []
++    for match in _SEGMENT_CUT_RE.finditer(prompt):
++        cuts.append(match.end() if match.group() == eos_token else match.start())
++    pieces = []
++    start = 0
++    for cut in cuts:
++        if cut > start:
++            pieces.append(prompt[start:cut])
++            start = cut
++    if start < len(prompt):
++        pieces.append(prompt[start:])
++    return pieces
++
++
++def _segments_safe(tokenizer: Any) -> bool:
++    """True if piecewise tokenization is provably the same as whole-prompt tokenization."""
++    try:
++        backend = getattr(tokenizer, "backend_tokenizer", None)
++        if backend is None:
++            return False
++        spec = json.loads(backend.to_str())
++        delimiters = (eos_token, USER_SP_TOKEN, ASSISTANT_SP_TOKEN)
++        added = spec.get("added_tokens") or []
++        spellings = {a["content"] for a in added}
++        if set(spellings) != set(tokenizer.get_added_vocab()):
++            return False
++        if not all(d in spellings for d in delimiters):
++            return False
++        if any(a.get("lstrip") or a.get("rstrip") or a.get("single_word") for a in added):
++            return False
++        if any("<" in s[1:] for s in spellings):
++            return False
++        if any(s != d and s.startswith(d) for s in spellings for d in delimiters):
++            return False
++        normalizer = spec.get("normalizer")
++        if normalizer not in (None, {"type": "Sequence", "normalizers": []}):
++            return False
++        pre = json.dumps(spec.get("pre_tokenizer"))
++        if "Metaspace" in pre or '"add_prefix_space": true' in pre:
++            return False
++        model = spec.get("model") or {}
++        if model.get("type") != "BPE" or model.get("dropout") is not None:
++            return False
++        if spec.get("truncation") is not None or spec.get("padding") is not None:
++            return False
++        # Self-check on a prompt that has every kind of cut and text on both sides of each.
++        probe = (
++            "<｜begin▁of▁sentence｜>S y\n " + USER_SP_TOKEN + " a<b 12345 ｜DSML｜ \n\n"
++            + ASSISTANT_SP_TOKEN + "</think> x " + eos_token + "  " + eos_token + USER_SP_TOKEN
++            + USER_SP_TOKEN + "é 漢字 <" + ASSISTANT_SP_TOKEN + "<think>"
++        )
++        whole = list(backend.encode(probe, add_special_tokens=False).ids)
++        pieces = _split_prompt_segments(probe)
++        if "".join(pieces) != probe:
++            return False
++        joined: list[int] = []
++        for piece in pieces:
++            joined.extend(backend.encode(piece, add_special_tokens=False).ids)
++        return joined == whole and whole == list(
++            tokenizer.encode(probe, add_special_tokens=False)
++        )
++    except Exception:
++        return False
++
++
++class _SegmentCache:
++    """Thread-safe LRU: prompt piece -> token ids, bounded by estimated bytes."""
++
++    def __init__(self, budget: int) -> None:
++        self.budget = budget
++        self.used = 0
++        self.hits = 0
++        self.misses = 0
++        self._data: OrderedDict[str, array] = OrderedDict()
++        self._lock = threading.Lock()
++
++    @staticmethod
++    def cost(piece: str, n_ids: int) -> int:
++        return 4 * len(piece) + 4 * n_ids + 160
++
++    def get_many(self, pieces: list[str]) -> dict[str, Any]:
++        found: dict[str, Any] = {}
++        with self._lock:
++            for piece in pieces:
++                ids = self._data.get(piece)
++                if ids is not None:
++                    self._data.move_to_end(piece)
++                    found[piece] = ids
++            self.hits += len(found)
++            self.misses += len(pieces) - len(found)
++        return found
++
++    def put(self, piece: str, ids: array) -> None:
++        cost = self.cost(piece, len(ids))
++        if cost > self.budget // 4:
++            return
++        with self._lock:
++            if piece in self._data:
++                return
++            self._data[piece] = ids
++            self.used += cost
++            while self.used > self.budget and self._data:
++                old, old_ids = self._data.popitem(last=False)
++                self.used -= self.cost(old, len(old_ids))
++
++    def __len__(self) -> int:
++        return len(self._data)
++# --- end of dsv41 patch 0096 block ------------------------------------------------------------------
++
+ 
+ def _normalize_messages(
+     messages: list[ChatCompletionMessageParam],
+ ) -> list[dict[str, Any]]:
+-    result = [dict(message) for message in copy.deepcopy(messages)]
++    # dsv41 patch 0096 (spark-ds41f #973): shallow copy per message instead of a deepcopy of the whole
++    # conversation; only top-level keys of the copies are assigned below and in apply_chat_template.
++    result = [dict(message) for message in messages]
+     for message in result:
+         role = message.get("role")
+         if role not in ("system", "developer", "user", "assistant", "tool"):
+@@ -49,6 +205,38 @@
+     """Wrap an HF tokenizer with the V4.1 prompt encoder."""
+     wrapped = copy.copy(tokenizer)
+     added_vocab = tokenizer.get_added_vocab()
++    # dsv41 patch 0096: segment token cache (see the block at the top of this file).
++    segment_budget = _segment_cache_budget()
++    segment_cache = (
++        _SegmentCache(segment_budget)
++        if segment_budget and isinstance(tokenizer, TokenizersBackend) and _segments_safe(tokenizer)
++        else None
++    )
++    backend_tokenizer = getattr(tokenizer, "backend_tokenizer", None)
++
++    def encode_prompt_segments(tok_self: Any, prompt: str) -> list[int] | None:
++        """ids of ``prompt`` via cached pieces, or None if the whole-prompt path must be used."""
++        if (
++            segment_cache is None
++            or getattr(tok_self, "split_special_tokens", False)
++            or backend_tokenizer.truncation is not None
++            or backend_tokenizer.padding is not None
++            or getattr(backend_tokenizer, "encode_special_tokens", False)
++        ):
++            return None
++        pieces = _split_prompt_segments(prompt)
++        known = segment_cache.get_many(pieces)
++        ids: list[int] = []
++        for piece in pieces:
++            piece_ids = known.get(piece)
++            if piece_ids is None:
++                piece_ids = array(
++                    "i", backend_tokenizer.encode(piece, add_special_tokens=False).ids
++                )
++                known[piece] = piece_ids
++                segment_cache.put(piece, piece_ids)
++            ids.extend(piece_ids)
++        return ids
+ 
+     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
+         def apply_chat_template(
+@@ -97,6 +285,10 @@
+                     for key in ("truncation", "max_length")
+                     if key in kwargs
+                 }
++                if not tokenizer_kwargs:
++                    segment_ids = encode_prompt_segments(self, prompt)
++                    if segment_ids is not None:
++                        return segment_ids
+                 return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+             return prompt
+ 
+@@ -109,6 +301,7 @@
+         def __reduce__(self):
+             return get_deepseek_v41_tokenizer, (tokenizer,)
+ 
++    wrapped._dsv41_segment_cache = segment_cache
+     _DeepseekV41Tokenizer.__name__ = f"DSV41{tokenizer.__class__.__name__}"
+     wrapped.__class__ = _DeepseekV41Tokenizer
+     return wrapped
+diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -79,8 +79,10 @@
+     """
+     merged: List[Dict[str, Any]] = []
+ 
++    # dsv41 patch 0096 (spark-ds41f #973): no per-message deepcopy. Nothing below mutates a nested
++    # structure of the input: tool blocks are new dicts, user messages and their block lists are
++    # copied shallowly before they are extended, all other messages are passed through unchanged.
+     for msg in messages:
+-        msg = copy.deepcopy(msg)
+         role = msg.get("role")
+ 
+         if role == "tool":
+@@ -113,8 +115,10 @@
+             if content_blocks is None:
+                 content = msg.get("content", "")
+                 content_blocks = (
+-                    content if isinstance(content, list) else [{"type": "text", "text": content}]
++                    list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
+                 )
++            else:
++                content_blocks = list(content_blocks)
+             if (
+                 merged
+                 and merged[-1].get("role") == "user"
+@@ -124,7 +128,7 @@
+                 merged[-1]["content_blocks"].extend(content_blocks)
+             else:
+                 # Preserve structured content and all message-level metadata.
+-                new_msg = msg
++                new_msg = dict(msg)
+                 new_msg["content_blocks"] = content_blocks
+                 merged.append(new_msg)
+         else:
+@@ -326,9 +330,13 @@
+     thinking_mode: str,
+     drop_thinking: bool = True,
+     reasoning_effort: Union[str, int, None] = None,
++    last_user_idx: Optional[int] = None,
+ ) -> str:
+     """
+     Render a single message at the given index into its V4.1 encoded string form.
++
++    dsv41 patch 0096: ``last_user_idx`` may be passed by the caller (must equal
++    ``find_last_user_index(messages)``) to avoid one backward scan per message.
+     """
+     assert 0 <= index < len(messages)
+     assert thinking_mode in ["chat", "thinking"], (
+@@ -336,7 +344,8 @@
+     )
+ 
+     msg = messages[index]
+-    last_user_idx = find_last_user_index(messages)
++    if last_user_idx is None:
++        last_user_idx = find_last_user_index(messages)
+ 
+     role = msg.get("role")
+     content = msg.get("content")
+@@ -564,7 +573,7 @@
+ 
+     full_messages = context + messages
+ 
+-    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
++    parts: List[str] = [bos_token] if add_default_bos_token and len(context) == 0 else []
+ 
+     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
+     effective_drop_thinking = drop_thinking
+@@ -579,13 +588,20 @@
+         num_to_render = len(messages)
+         context_len = len(context)
+ 
++    # dsv41 patch 0096 (spark-ds41f #973): one scan of the final message list instead of one per
++    # rendered message (was quadratic in tool loops, where merged tool results are skipped).
++    last_user_idx = find_last_user_index(full_messages)
++
+     for idx in range(num_to_render):
+-        prompt += render_message(
+-            idx + context_len,
+-            full_messages,
+-            thinking_mode=thinking_mode,
+-            drop_thinking=effective_drop_thinking,
+-            reasoning_effort=reasoning_effort,
++        parts.append(
++            render_message(
++                idx + context_len,
++                full_messages,
++                thinking_mode=thinking_mode,
++                drop_thinking=effective_drop_thinking,
++                reasoning_effort=reasoning_effort,
++                last_user_idx=last_user_idx,
++            )
+         )
+ 
+-    return prompt
++    return "".join(parts)

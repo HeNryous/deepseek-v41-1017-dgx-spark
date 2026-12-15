@@ -113,6 +113,16 @@ logger = init_logger(__name__)
 # scheduling every request scheduled now gets exactly that many draft placeholders, so the next step verifies at most
 # that many drafts) goes to the DSpark speculator before this step runs, which then runs its Markov loop only that deep.
 _DSV41_MARKOV_TRIM = os.environ.get("VLLM_DSV41_MARKOV_TRIM", "0").strip() not in ("", "0")
+# dsv41 patch 0085b: after at least this many prefill tokens, empty the allocator cache once when the engine core
+# goes idle (dsv41_release_if_due); a file named by VLLM_DSV41_RELEASE_FILE overrides it live (0 = off).
+def _dsv41_int_env(name: str) -> int:
+    try:
+        return int(os.environ.get(name, "0").strip() or 0)
+    except ValueError:
+        return 0
+_DSV41_RELEASE_TOKENS = _dsv41_int_env("VLLM_DSV41_RELEASE_TOKENS")
+_DSV41_RELEASE_FILE = os.environ.get("VLLM_DSV41_RELEASE_FILE", "")
+_DSV41_RELEASE_COUNT = _DSV41_RELEASE_TOKENS > 0 or bool(_DSV41_RELEASE_FILE)
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig, use_v2_model_runner: bool) -> int:
@@ -1266,6 +1276,37 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
 
+    def dsv41_release_if_due(self) -> None:
+        """dsv41 patch 0085b: called by the engine core on every rank when it goes idle. If at least the
+        threshold of prefill tokens ran since the last release, give the allocator's unused cache back once."""
+        try:
+            self._dsv41_release_if_due()
+        except Exception as e:  # noqa: BLE001  (never raise: a FAILURE reply would desync collective_rpc)
+            logger.warning("dsv41 patch 0085b: release failed: %r", e)
+
+    def _dsv41_release_if_due(self) -> None:
+        threshold = _DSV41_RELEASE_TOKENS
+        if _DSV41_RELEASE_FILE:
+            try:
+                with open(_DSV41_RELEASE_FILE) as f:
+                    threshold = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pass
+        since = getattr(self, "_dsv41_prefill_since_release", 0)
+        if threshold <= 0 or since < threshold:
+            return
+        self._dsv41_prefill_since_release = 0
+        t0 = time.monotonic()
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_reserved()
+        torch.accelerator.empty_cache()
+        after = torch.cuda.memory_reserved()
+        logger.info(
+            "dsv41 patch 0085b: idle, after %d prefill tokens released %.0f MiB of cached memory "
+            "(reserved %.0f -> %.0f MiB) in %.1f ms",
+            since, (before - after) / 2**20, before / 2**20, after / 2**20, (time.monotonic() - t0) * 1e3,
+        )
+
     @torch.inference_mode()
     @with_gpu_sync_check
     def execute_model(
@@ -1327,6 +1368,12 @@ class Worker(WorkerBase):
                 comm_handles=comm_handles,
                 comm_postprocess=comm_postprocess,
             )
+
+        if _DSV41_RELEASE_COUNT and forward_pass:
+            # dsv41 patch 0085b: count prefill tokens only; the release happens at idle
+            n = sum(t for t in scheduler_output.num_scheduled_tokens.values() if t > 32)
+            if n:
+                self._dsv41_prefill_since_release = getattr(self, "_dsv41_prefill_since_release", 0) + n
 
         if _DSV41_MARKOV_TRIM:
             # dsv41 patch 0066: read by this step's propose (sample_tokens follows execute_model on every rank)

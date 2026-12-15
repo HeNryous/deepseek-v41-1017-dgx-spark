@@ -70,6 +70,45 @@ logger = init_logger(__name__)
 # request loads at most what fits that share of the CPU tier; the rest is computed.
 _DSV41_LOAD_FRACTION = float(os.environ.get("VLLM_DSV41_OFFLOAD_LOAD_FRACTION", "0") or 0)
 
+# dsv41 patch 0084: load a prefix larger than the per-request cap in rounds. When a lookup
+# was cut by the 0081 default cap and more of the prompt remains, the request is flagged; once
+# that load has arrived, the scheduler asks again from the reached boundary (0084 in
+# vllm/v1/core/sched/scheduler.py) until a round comes back short. Off by default.
+_DSV41_ROUNDS = os.environ.get("VLLM_DSV41_OFFLOAD_ROUNDS", "0") == "1"
+
+# dsv41 patch 0084 v26h: admission control before promotion. At most this many requests have offload work in
+# flight (promotions from the file tier, an async load, or 0084 follow-up rounds). Default floor(1 / load
+# fraction) of 0081, so that their capped loads fit the CPU tier together; 0 = off. Active only with
+# VLLM_DSV41_OFFLOAD_ROUNDS=1.
+def _dsv41_env_number(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("dsv41 patch 0084: ignoring %s=%r (not a number)", name, raw)
+        return default
+
+
+_DSV41_MAX_LOADS = int(
+    _dsv41_env_number(
+        "VLLM_DSV41_OFFLOAD_MAX_LOADS",
+        int(1.0 / _DSV41_LOAD_FRACTION + 1e-9) if _DSV41_LOAD_FRACTION > 0 else 0,
+    )
+)
+# absolute per-request limit of the admission wait (never reset); afterwards the request proceeds as in v24
+_DSV41_ADMIT_WAIT_S = _dsv41_env_number("VLLM_DSV41_OFFLOAD_ADMIT_WAIT_S", 120.0)
+# dsv41 patch 0099: admission slots are released from live state (incident 01.12.2026: two WAITING requests the
+# scheduler no longer scanned held both slots for 289 s, and the 120 s wait limit was checked only when a waiter
+# was scanned). With the fix (default on, 0 = v37 behaviour):
+#   (a) a slot is held only by an in-flight load job, pending 0084 rounds, or - while not running - a deferred
+#       lookup (promotions) refreshed within VLLM_DSV41_ADMIT_HOLD_S and not deferred longer than the wait limit;
+#       a hit that was never turned into a load no longer holds a slot; stale holders are dropped (one WARNING);
+#   (b) the wait limit is enforced at every scheduler step for all waiters, scanned or not.
+_DSV41_ADMIT_FIX = os.environ.get("VLLM_DSV41_ADMIT_FIX", "1").strip() != "0"
+_DSV41_ADMIT_HOLD_S = _dsv41_env_number("VLLM_DSV41_ADMIT_HOLD_S", 15.0)
+
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
 MATCHER_MEDIUM_KEY = "medium"
 MATCHER_LOCALITY_KEY = "locality"
@@ -386,6 +425,27 @@ class RequestOffloadState:
     partial_tail_boundary: int | None = None
     # True once on_request_finished has been signaled to the manager.
     finished_signaled: bool = False
+    # dsv41 patch 0084: the last lookup was cut by max_load_tokens and more prompt remains
+    dsv41_more: bool = False
+    # dsv41 patch 0084: deferred follow-up lookups of this request (for the log)
+    dsv41_pending: int = 0
+    # dsv41 patch 0084: position of the last logged lookup (one log line per position)
+    dsv41_logged: int = -1
+    # dsv41 patch 0084 (v26e): max_load_tokens is the 0081 default, not set by the client
+    dsv41_default_cap: bool = False
+    # dsv41 patch 0084 v26h: result of the last real lookup (None = deferred by the backend, i.e. promotions
+    # running); set to None on admission, to 0 when the last round has arrived or the request was preempted
+    dsv41_last_hit: int | None = 0
+    # dsv41 patch 0084 v26h: first admission deferral (time.monotonic), never reset
+    dsv41_wait_since: float | None = None
+    # dsv41 patch 0084 v26h: the absolute admission wait ran out; proceeds as in v24 from now on
+    dsv41_gave_up: bool = False
+    # dsv41 patch 0099: start of the current run of deferred lookups (admission counts), None = no run
+    dsv41_hold_since: float | None = None
+    # dsv41 patch 0099: last refresh of that run (admission or a real lookup that was deferred again)
+    dsv41_hold_seen: float | None = None
+    # dsv41 patch 0099: the stale-holder WARNING was logged for the current run
+    dsv41_stale_warned: bool = False
 
     def __post_init__(self) -> None:
         self.group_states = tuple(
@@ -639,8 +699,21 @@ class OffloadingConnectorScheduler:
 
         self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
 
+        # dsv41 patch 0098 (upstream #66719): the compute-store path asks the manager
+        # to store the chunks that fit instead of all-or-nothing. On when the manager
+        # supports it (CPU or tiering manager, VLLM_DSV41_OFFLOAD_PARTIAL not 0).
+        self._dsv41_partial_store = bool(
+            getattr(self.manager, "dsv41_partial_store", False)
+        )
+        logger.info(
+            "dsv41 patch 0098: partial stores into the CPU tier %s",
+            "on" if self._dsv41_partial_store else "off",
+        )
+
         # dsv41 patch 0081: default max_load_tokens from the CPU tier and the groups
         self._dsv41_load_cap: int | None = None
+        # dsv41 patch 0084: a hit within a few chunks of the cap counts as cut by it
+        self._dsv41_chunk_tokens = max((g.tokens_per_chunk for g in self.config.kv_group_configs), default=0)
         num_cpu_chunks = int(getattr(spec, "num_chunks", 0) or 0)
         full = [g for g in self.config.kv_group_configs if g.sliding_window_size_in_chunks is None]
         windowed = [g for g in self.config.kv_group_configs if g.sliding_window_size_in_chunks is not None]
@@ -660,6 +733,25 @@ class OffloadingConnectorScheduler:
             self._dsv41_load_cap,
             _DSV41_LOAD_FRACTION,
         )
+        # dsv41 patch 0084 v26h: admission control (0 = off)
+        self._dsv41_max_loads = max(0, _DSV41_MAX_LOADS) if _DSV41_ROUNDS else 0
+        # requests that may hold a slot; membership is re-checked against live state (_dsv41_holds)
+        self._dsv41_holders: set[ReqId] = set()
+        # requests waiting for a slot -> (priority, arrival_time), admitted in this order
+        self._dsv41_waiters: dict[ReqId, tuple[int, float]] = {}
+        if self._dsv41_max_loads > 0:
+            logger.info(
+                "dsv41 patch 0084 v26h: at most %d requests with offload work in flight; others whose next "
+                "chunk is offloaded wait up to %.0f s (absolute) for a slot",
+                self._dsv41_max_loads,
+                _DSV41_ADMIT_WAIT_S,
+            )
+            logger.info(
+                "dsv41 patch 0099: admission slots from live state %s (deferred holds expire after %.0f s "
+                "without a refresh; wait limit checked every step)",
+                "on" if _DSV41_ADMIT_FIX else "off",
+                _DSV41_ADMIT_HOLD_S,
+            )
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1061,6 +1153,7 @@ class OffloadingConnectorScheduler:
         )
         if req_status.max_load_tokens is None and self._dsv41_load_cap is not None:
             req_status.max_load_tokens = self._dsv41_load_cap  # dsv41 patch 0081
+            req_status.dsv41_default_cap = True  # dsv41 patch 0084 (v26e)
         self._req_status[request.request_id] = req_status
 
     def get_num_new_matched_tokens(
@@ -1105,8 +1198,13 @@ class OffloadingConnectorScheduler:
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
+        dsv41_deferred = False  # dsv41 patch 0084 v26h
         if request.skip_reading_prefix_cache:
             num_hit_tokens = 0
+        elif self._dsv41_max_loads > 0 and not self._dsv41_admit(req_status):
+            # dsv41 patch 0084 v26h: waits for an admission slot. No lookup, so no promotion is started.
+            num_hit_tokens = None
+            dsv41_deferred = True
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
@@ -1119,9 +1217,261 @@ class OffloadingConnectorScheduler:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
+        if self._dsv41_max_loads > 0 and not dsv41_deferred:
+            self._dsv41_note_lookup(req_status, num_hit_tokens)  # dsv41 patch 0084 v26h
+        if _DSV41_ROUNDS:  # dsv41 patch 0084
+            # rounds only past the 0081 default cap, never past a cap the client set (v26e)
+            cap = req_status.max_load_tokens if req_status.dsv41_default_cap else None
+            tol = 4 * self._dsv41_chunk_tokens
+            req_status.dsv41_more = bool(
+                cap
+                and num_hit_tokens
+                and num_hit_tokens + tol >= cap
+                and num_computed_tokens + num_hit_tokens + tol < request.num_tokens
+            )
+            if num_hit_tokens is None:
+                if getattr(request, "dsv41_load_more", False):
+                    req_status.dsv41_pending += 1
+                    if req_status.dsv41_pending in (1, 100, 1000, 10000):
+                        logger.info("dsv41 patch 0084: lookup %s from %d pending (%d times)",
+                                    request.request_id, num_computed_tokens, req_status.dsv41_pending)
+            elif (
+                req_status.dsv41_more or getattr(request, "dsv41_load_more", False)
+            ) and req_status.dsv41_logged != num_computed_tokens:
+                req_status.dsv41_logged = num_computed_tokens
+                logger.info("dsv41 patch 0084: lookup %s from %d: hit %d of %d prompt tokens, cap %s, more %s",
+                            request.request_id, num_computed_tokens, num_hit_tokens, request.num_tokens,
+                            cap, req_status.dsv41_more)
+                req_status.dsv41_pending = 0
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         return num_hit_tokens, bool(num_hit_tokens)
+
+    def dsv41_wants_more(self, request: Request) -> bool:
+        """dsv41 patch 0084: True if the request's last lookup was cut by the load cap
+        while more of its prompt remains (the scheduler then loads the next round)."""
+        req_status = self._req_status.get(request.request_id)
+        return bool(req_status is not None and req_status.dsv41_more)
+
+    # ---- dsv41 patch 0084 v26h: admission control before promotion ------------------------------------------
+    def _dsv41_alive(self, req_id: ReqId) -> bool:
+        req_status = self._req_status.get(req_id)
+        return (
+            req_status is not None
+            and not req_status.finished_signaled
+            and not req_status.req.is_finished()
+        )
+
+    def _dsv41_has_load_job(self, req_status: RequestOffloadState) -> bool:
+        for job_id in req_status.transfer_jobs:
+            job = self._jobs.get(job_id)
+            if job is not None and not job.is_store:
+                return True
+        return False
+
+    def _dsv41_holds(self, req_id: ReqId) -> bool:
+        """Whether the request has offload work in flight, from live state only: an async load not yet
+        finished, 0084 follow-up rounds pending, or (not running) a last lookup that was deferred by the
+        backend (promotions) or hit chunks not yet loaded."""
+        if not self._dsv41_alive(req_id):
+            return False
+        req_status = self._req_status[req_id]
+        request = req_status.req
+        if self._dsv41_has_load_job(req_status) or getattr(request, "dsv41_load_more", False):
+            return True
+        if request.status == RequestStatus.RUNNING:
+            return False
+        if not _DSV41_ADMIT_FIX:
+            return req_status.dsv41_last_hit != 0
+        # dsv41 patch 0099: a hit (> 0) without a load job holds nothing (the scheduler did not load it: the
+        # request waits for compute, or its hit was cut); a deferred lookup holds only while it is fresh
+        if req_status.dsv41_last_hit is None:
+            return self._dsv41_hold_stale(req_status, time.monotonic()) is None
+        return False
+
+    def _dsv41_hold_stale(self, req_status: RequestOffloadState, now: float) -> float | None:
+        """dsv41 patch 0099: age of a deferred-lookup hold that ran out (not refreshed within
+        _DSV41_ADMIT_HOLD_S, or deferred for longer than the wait limit), None while it is fresh."""
+        if req_status.dsv41_hold_since is None or req_status.dsv41_hold_seen is None:
+            req_status.dsv41_hold_since = req_status.dsv41_hold_seen = now
+        if (
+            now - req_status.dsv41_hold_seen > _DSV41_ADMIT_HOLD_S
+            or now - req_status.dsv41_hold_since > _DSV41_ADMIT_WAIT_S
+        ):
+            return now - req_status.dsv41_hold_since
+        return None
+
+    def _dsv41_hold_refresh(
+        self, req_status: RequestOffloadState, now: float, prev_last_hit: int | None
+    ) -> None:
+        """dsv41 patch 0099: an admission or a deferred lookup. Starts a new hold run unless the previous
+        lookup was deferred too (a re-admission does not reset the age of a run that never resolved)."""
+        if prev_last_hit is not None or req_status.dsv41_hold_since is None:
+            req_status.dsv41_hold_since = now
+            req_status.dsv41_stale_warned = False
+        req_status.dsv41_hold_seen = now
+
+    def _dsv41_inflight(self) -> int:
+        """Number of requests with offload work in flight; drops stale holders."""
+        stale = [rid for rid in self._dsv41_holders if not self._dsv41_holds(rid)]
+        for rid in stale:
+            self._dsv41_holders.discard(rid)
+        if _DSV41_ADMIT_FIX and stale:  # dsv41 patch 0099: one WARNING per stale hold run
+            now = time.monotonic()
+            for rid in stale:
+                req_status = self._req_status.get(rid)
+                if (
+                    req_status is None
+                    or req_status.dsv41_stale_warned
+                    or req_status.dsv41_last_hit is not None
+                    or not self._dsv41_alive(rid)
+                    or req_status.req.status == RequestStatus.RUNNING
+                ):
+                    continue
+                age = self._dsv41_hold_stale(req_status, now)
+                if age is None:
+                    continue
+                req_status.dsv41_stale_warned = True
+                logger.warning(
+                    "dsv41 patch 0099: request %s dropped as a stale admission holder after %.1f s "
+                    "(deferred lookup, last refresh %.1f s ago; in flight now: %d of %d)",
+                    rid, age, now - (req_status.dsv41_hold_seen or now),
+                    len(self._dsv41_holders), self._dsv41_max_loads,
+                )
+        return len(self._dsv41_holders)
+
+    def _dsv41_probe(self, req_status: RequestOffloadState) -> LookupResult:
+        """Would the request's lookup promote from a secondary tier? Asks the manager without promoting
+        (TieringOffloadingManager.dsv41_probe_offloaded) for the keys of the first lookup group from the
+        computed prefix up to the load cap. Managers without the probe (no tiering) cannot promote: MISS."""
+        probe = getattr(self.manager, "dsv41_probe_offloaded", None)
+        if probe is None or not self._lookup_groups:
+            return LookupResult.MISS
+        group_idx = self._lookup_groups[0]
+        tokens_per_chunk = self.config.kv_group_configs[group_idx].tokens_per_chunk
+        keys = req_status.group_states[group_idx].offload_keys
+        local = req_status.num_locally_computed_tokens
+        end_tokens = req_status.req.num_tokens
+        if req_status.max_load_tokens is not None:
+            end_tokens = min(end_tokens, local + req_status.max_load_tokens)
+        start = local // tokens_per_chunk
+        end = min(len(keys), end_tokens // tokens_per_chunk)
+        if end <= start:
+            return LookupResult.MISS
+        return probe(keys[start:end], req_status.req_context)
+
+    def _dsv41_admit(self, req_status: RequestOffloadState) -> bool:
+        """True: run the lookup now. False: wait for a slot (the caller returns None, no lookup)."""
+        request = req_status.req
+        rid = request.request_id
+        # in flight already (incl. 0084 follow-up rounds), or gave up waiting: never blocked
+        if getattr(request, "dsv41_load_more", False) or req_status.dsv41_gave_up:
+            return True
+        if rid in self._dsv41_holders and self._dsv41_holds(rid):
+            return True
+        now = time.monotonic()
+        inflight = self._dsv41_inflight()
+        free = self._dsv41_max_loads - inflight
+        if free > 0:
+            rank = (request.priority, request.arrival_time)
+            ahead = sum(
+                1
+                for w, w_rank in self._dsv41_waiters.items()
+                if w != rid and w_rank < rank and self._dsv41_alive(w)
+            )
+            if ahead < free:
+                self._dsv41_holders.add(rid)
+                if _DSV41_ADMIT_FIX:  # dsv41 patch 0099
+                    self._dsv41_hold_refresh(req_status, now, req_status.dsv41_last_hit)
+                req_status.dsv41_last_hit = None  # holds the slot until its lookup says otherwise
+                if self._dsv41_waiters.pop(rid, None) is not None:
+                    logger.info(
+                        "dsv41 patch 0084 v26h: request %s admitted after %.1f s (in flight before: %d of %d)",
+                        rid, now - (req_status.dsv41_wait_since or now), inflight, self._dsv41_max_loads,
+                    )
+                return True
+        verdict = self._dsv41_probe(req_status)
+        if verdict is LookupResult.MISS:
+            # nothing to promote (fresh prompt, or CPU-tier hits only): never waits
+            if self._dsv41_waiters.pop(rid, None) is not None:
+                logger.info(
+                    "dsv41 patch 0084 v26h: request %s stops waiting after %.1f s: nothing left to promote "
+                    "(in flight: %d of %d)",
+                    rid, now - (req_status.dsv41_wait_since or now), inflight, self._dsv41_max_loads,
+                )
+            return True
+        if req_status.dsv41_wait_since is None:
+            req_status.dsv41_wait_since = now
+        waited = now - req_status.dsv41_wait_since
+        if waited >= _DSV41_ADMIT_WAIT_S:
+            req_status.dsv41_gave_up = True
+            self._dsv41_waiters.pop(rid, None)
+            logger.warning(
+                "dsv41 patch 0084 v26h: request %s gives up waiting for a slot after %.1f s (in flight: %d of "
+                "%d); CPU-tier hits or compute, as without admission control",
+                rid, waited, inflight, self._dsv41_max_loads,
+            )
+            return True
+        if rid not in self._dsv41_waiters:
+            logger.info(
+                "dsv41 patch 0084 v26h: request %s waits for a slot (next chunk %s; in flight: %d of %d; "
+                "waited so far %.1f s of %.0f s)",
+                rid, "offloaded" if verdict is not LookupResult.RETRY else "unknown yet",
+                inflight, self._dsv41_max_loads, waited, _DSV41_ADMIT_WAIT_S,
+            )
+        self._dsv41_waiters[rid] = (request.priority, request.arrival_time)
+        return False
+
+    def _dsv41_note_lookup(
+        self, req_status: RequestOffloadState, num_hit_tokens: int | None
+    ) -> None:
+        """Record a real lookup. A deferred lookup (promotions running) or a hit makes the request a holder,
+        also one that was not admitted (fresh prompt with CPU hits, gave up, or a race with the probe): it
+        has work in flight and is counted. A 0 result lets _dsv41_holds drop it (unless rounds pend)."""
+        if _DSV41_ADMIT_FIX and num_hit_tokens is None:  # dsv41 patch 0099: refresh the deferred hold
+            self._dsv41_hold_refresh(req_status, time.monotonic(), req_status.dsv41_last_hit)
+        req_status.dsv41_last_hit = num_hit_tokens
+        if num_hit_tokens is None or num_hit_tokens > 0:
+            self._dsv41_holders.add(req_status.req.request_id)
+
+    def _dsv41_drop(self, req_id: ReqId, why: str) -> None:
+        self._dsv41_holders.discard(req_id)
+        if self._dsv41_waiters.pop(req_id, None) is not None:
+            req_status = self._req_status.get(req_id)
+            since = req_status.dsv41_wait_since if req_status is not None else None
+            logger.info(
+                "dsv41 patch 0084 v26h: request %s %s while waiting for a slot (waited %.1f s)",
+                req_id, why, time.monotonic() - since if since is not None else 0.0,
+            )
+
+    def _dsv41_reconcile(self, scheduler_output: SchedulerOutput) -> None:
+        """Once per step: drop preempted and finished requests, then re-derive the holders from live state."""
+        for rid in scheduler_output.preempted_req_ids or ():
+            req_status = self._req_status.get(rid)
+            if req_status is not None:
+                req_status.dsv41_last_hit = 0
+            self._dsv41_holders.discard(rid)
+        for rid in scheduler_output.finished_req_ids or ():
+            self._dsv41_drop(rid, "finished")
+        inflight = self._dsv41_inflight()
+        for rid in [w for w in self._dsv41_waiters if not self._dsv41_alive(w)]:
+            self._dsv41_drop(rid, "gone")
+        if _DSV41_ADMIT_FIX:
+            # dsv41 patch 0099: the absolute wait limit holds for every waiter, also one the scheduler does not
+            # reach in its scan (a request ahead of it ends the pass); it then proceeds as without admission control
+            now = time.monotonic()
+            for rid in list(self._dsv41_waiters):
+                req_status = self._req_status.get(rid)
+                since = req_status.dsv41_wait_since if req_status is not None else None
+                if since is None or now - since < _DSV41_ADMIT_WAIT_S:
+                    continue
+                req_status.dsv41_gave_up = True
+                self._dsv41_waiters.pop(rid, None)
+                logger.warning(
+                    "dsv41 patch 0099: request %s gives up waiting for a slot after %.1f s (checked at step end; "
+                    "in flight: %d of %d); CPU-tier hits or compute, as without admission control",
+                    rid, now - since, inflight, self._dsv41_max_loads,
+                )
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
@@ -1228,6 +1578,8 @@ class OffloadingConnectorScheduler:
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
+        if self._dsv41_max_loads > 0:
+            self._dsv41_holders.add(request.request_id)  # dsv41 patch 0084 v26h
         self._jobs[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
             pending_count=self.config.num_workers,
@@ -1564,6 +1916,8 @@ class OffloadingConnectorScheduler:
             # Filter out chunks skipped due to sliding window attention / SSM
             # or unreachable by the load path's alignment constraints.
             new_offload_keys: list[OffloadKey] = []
+            # dsv41 patch 0098: (config group index, chunk index) of each offered key
+            new_offload_key_chunks: list[tuple[int, int]] = []
             group_store_ranges: list[tuple[int, int]] = []
 
             reachable_boundaries: tuple[int, ...] = ()
@@ -1572,8 +1926,8 @@ class OffloadingConnectorScheduler:
                 if req.shared_prefix_boundary:
                     reachable_boundaries += (req.shared_prefix_boundary,)
 
-            for group_config, group_state in zip(
-                self.config.kv_group_configs, req_status.group_states
+            for config_group_idx, (group_config, group_state) in enumerate(  # patch 0098
+                zip(self.config.kv_group_configs, req_status.group_states)
             ):
                 num_chunks = req_status.storable_chunks(
                     group_config, group_state, num_offloadable_tokens
@@ -1685,14 +2039,22 @@ class OffloadingConnectorScheduler:
                     ):
                         continue
                     new_offload_keys.append(offload_key)
+                    new_offload_key_chunks.append(  # dsv41 patch 0098
+                        (config_group_idx, abs_chunk_idx)
+                    )
 
             if not new_offload_keys:
                 req_status.advance_stored_idx(num_offloadable_tokens)
                 continue
 
-            store_output = self.manager.prepare_store(
-                new_offload_keys, req_status.req_context
-            )
+            if self._dsv41_partial_store:  # dsv41 patch 0098: store the chunks that fit
+                store_output = self.manager.prepare_store(
+                    new_offload_keys, req_status.req_context, dsv41_partial=True
+                )
+            else:
+                store_output = self.manager.prepare_store(
+                    new_offload_keys, req_status.req_context
+                )
             if store_output is None:
                 self._connector_stats.increase_counter(
                     _ConnectorMetricName.ALLOCATION_FAILURE
@@ -1700,8 +2062,35 @@ class OffloadingConnectorScheduler:
                 logger.warning("Request %s: cannot store chunks", req_id)
                 continue
 
+            keys_to_retry = store_output.keys_to_retry  # dsv41 patch 0098
+            if keys_to_retry:
+                self._dsv41_cut_store_ranges(
+                    req_id,
+                    new_offload_keys,
+                    new_offload_key_chunks,
+                    group_store_ranges,
+                    keys_to_retry,
+                    store_output.keys_to_store,
+                )
+                if req.is_finished():
+                    # a finished request is not offered again: the rest is lost
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.ALLOCATION_FAILURE
+                    )
+                    logger.warning("Request %s: cannot store chunks", req_id)
+
             if not store_output.keys_to_store:
-                req_status.advance_stored_idx(num_offloadable_tokens)
+                if keys_to_retry:
+                    # dsv41 patch 0098: nothing fit; only the ranges before each
+                    # group's cut are passed, the rest is offered on the next step
+                    for group_state, (_, end_chunk_idx) in zip(
+                        req_status.group_states, group_store_ranges
+                    ):
+                        group_state.next_stored_chunk_idx = max(
+                            group_state.next_stored_chunk_idx, end_chunk_idx
+                        )
+                else:
+                    req_status.advance_stored_idx(num_offloadable_tokens)
                 continue
 
             keys_to_store = set(store_output.keys_to_store)
@@ -1804,6 +2193,44 @@ class OffloadingConnectorScheduler:
 
         return store_jobs
 
+    @staticmethod
+    def _dsv41_cut_store_ranges(
+        req_id: str,
+        offered_keys: list[OffloadKey],
+        offered_key_chunks: list[tuple[int, int]],
+        group_store_ranges: list[tuple[int, int]],
+        keys_to_retry: list[OffloadKey],
+        keys_to_store: list[OffloadKey],
+    ) -> None:
+        """dsv41 patch 0098 (upstream #66719): end each group's store range at its
+        first chunk to retry, so next_stored_chunk_idx passes only the chunks the
+        manager took or already holds, and the rest is offered again next step."""
+        key_chunks = dict(zip(offered_keys, offered_key_chunks))
+        for key in keys_to_retry:
+            where = key_chunks.get(key)
+            if where is None:
+                logger.error("dsv41 patch 0098: request %s: a key to retry was not offered", req_id)
+                continue
+            config_group_idx, chunk_idx = where
+            start_chunk_idx, end_chunk_idx = group_store_ranges[config_group_idx]
+            group_store_ranges[config_group_idx] = (
+                start_chunk_idx,
+                min(end_chunk_idx, chunk_idx),
+            )
+        # The manager's contract (see PrepareStoreOutput.keys_to_retry). A breach
+        # cannot corrupt data (a chunk below a cut that was not stored is a hole
+        # that ends later lookups), so it is logged, not asserted.
+        retried = set(keys_to_retry)
+        if not retried.isdisjoint(keys_to_store) or any(
+            (key in retried) != (chunk_idx >= group_store_ranges[group_idx][1])
+            for key, (group_idx, chunk_idx) in key_chunks.items()
+        ):
+            logger.error(
+                "dsv41 patch 0098: request %s: keys to retry are not each group's "
+                "offered keys from its cut",
+                req_id,
+            )
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -1813,6 +2240,9 @@ class OffloadingConnectorScheduler:
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
         )
         self.manager.on_schedule_end(schedule_end_context)
+
+        if self._dsv41_max_loads > 0:
+            self._dsv41_reconcile(scheduler_output)  # dsv41 patch 0084 v26h
 
         # Flush jobs for preempted requests.
         for req_id in scheduler_output.preempted_req_ids or ():
@@ -1930,6 +2360,10 @@ class OffloadingConnectorScheduler:
                 self.manager.complete_store(job_status.keys, req_status.req_context)
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
+                if self._dsv41_max_loads > 0 and not req_status.dsv41_more:
+                    # dsv41 patch 0084 v26h: last (or only) round arrived: the slot is free. With more
+                    # rounds the request keeps it; the scheduler sets dsv41_load_more next step.
+                    req_status.dsv41_last_hit = 0
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
@@ -1977,6 +2411,8 @@ class OffloadingConnectorScheduler:
             returned by the engine.
 
         """
+        if self._dsv41_max_loads > 0:
+            self._dsv41_drop(request.request_id, "finished or aborted")  # dsv41 patch 0084 v26h
         req_status = self._req_status.get(request.request_id)
 
         if req_status is None:
