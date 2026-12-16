@@ -28,9 +28,9 @@
 # (0091: one count can be set back, see its header), 0096, 0098 and 0099 are on by default
 # (VLLM_DSV41_SEGMENT_CACHE_MB=0, VLLM_DSV41_OFFLOAD_PARTIAL=0, VLLM_DSV41_ADMIT_FIX=0 turn them off); 0097 is off.
 # exl3_mrow, exl3_rdma, exl3_mhc and exl3_router have new sources: build the plugin's JIT
-# kernels before the first start (README, step 4). 0064-0099 change no CUDA source; the Triton kernels of 0066 and 0067
+# kernels before the first start (README, step 4). 0064-0100 change no CUDA source; the Triton kernels of 0066 and 0067
 # compile at the first start.
-# The image ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v38 has exactly these files (the files of v24: commit
+# The image ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v39 has exactly these files (the files of v24: commit
 # "v24: KV offload across two nodes (0077/0081), 1M context, replay skip, Engram lookahead"). Since v32 the images also
 # carry the exllamav3 1.6.4 wheel, built in the recipe's build environment (README, "Upstream fixes and recipe v2.0
 # pieces"). This Dockerfile does not install it: on a base with exllamav3 1.6.0 the result keeps 1.6.0 (the EXL3 kernel

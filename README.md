@@ -6,7 +6,7 @@ A ready-to-run setup for **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/dee
 **KLD 0.0201** against the native 1017 on sudoingX's KLD panel), a complete vLLM serving image, 1M context, image
 input, tool calling and DSpark speculative decoding. Every number below was measured on this exact setup.
 
-Since 15.12. the same setup (image v38, same flags) also serves **DeepSeek-V4.1-Flash-1214**
+Since 15.12. the same setup (same flags; image v38, since 16.12. v39) also serves **DeepSeek-V4.1-Flash-1214**
 ([HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark](https://huggingface.co/HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark),
 KLD 0.0159 on the same panel); see "DeepSeek-V4.1-Flash-1214 (15.12.)" below. Unless a section says otherwise, the
 numbers are for 1017.
@@ -59,10 +59,10 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 model-00047-of-00048.safetensor
 > same sizes but different content.
 
 **Image and release.** The steps above use image `:v24`, the last image of the measurements in "Expected results".
-The newest image is `:v38` (what we run since 02.12.; see "What is in the image" and the dated sections); to use it,
+The newest image is `:v39` (what we run since 16.12.; see "What is in the image" and the dated sections); to use it,
 replace the tag in steps 1 and 4 and set `IMAGE`. `serve/serve_example.sh` reads `IMAGE`, `MODEL_DIR` and `SERVED`
 from the environment: `MODEL_DIR` (the model folder) and `SERVED` (the served model name) select 1017 or 1214. For
-1214 we use `:v38`, the 1214 folder with the two **1214** Engram shards and
+1214 we use `:v39`, the 1214 folder with the two **1214** Engram shards and
 `SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2`; download and numbers are in "DeepSeek-V4.1-Flash-1214 (15.12.)".
 
 The server is ready after ~6 minutes (OpenAI-compatible API on port 8000):
@@ -131,8 +131,9 @@ for v12 as well. Since the night of 21.10. we run image v22 = v12 + patches 0064
 0075–0081 at max-model-len 1,048,576 with the KV offload across both nodes (see "From v22 to v24"). v6–v11, v13–v21
 and v23 were internal builds and are not published. The images after v24 are described in their dated sections:
 v29 = v24 + 0084, 0085b, 0074b, v30 = v29 + 0091 and 0090, v32 = v30 + the exllamav3 1.6.4 wheel (all 25.10.),
-v35 = v32 + 0095 + 0096 (15.11.), v36 = v35 + 0097 (16.11.), v37 = v36 + 0098 (28.11.) and v38 = v37 + 0099, which
-we run since 02.12. Published: v29, v30, v32 and v38; the tags between them were internal or test builds.
+v35 = v32 + 0095 + 0096 (15.11.), v36 = v35 + 0097 (16.11.), v37 = v36 + 0098 (28.11.), v38 = v37 + 0099 (02.12.)
+and v39 = v38 + 0100, which we run since 16.12. Published: v29, v30, v32, v38 and v39; the tags between them were
+internal or test builds.
 
 **Long context, fairness and memory** (image v4i unless noted; the later changes are mainly in decode-time paths, the
 other rows were not re-measured)
@@ -375,13 +376,14 @@ The serving image of the [sudoingX recipe](https://github.com/sudoingX/dgx-spark
 | 0097 | near-tie acceptance of DSpark drafts: a draft token with p ≥ k · max p is accepted without the exact test (`VLLM_DSV41_NEAR_TIE_K`, or per request with `VLLM_DSV41_NEAR_TIE_REQ=1` and `vllm_xargs {"near_tie_k": k}`); not exact at T > 0 | in v36, off by default. k 0.7: +25–29 % decode on thinking text and code, but repetition loops in long agent sessions (17 of 32 replays, exact 3 of 56); **in use for background requests only** (same section) |
 | 0098 | KV offload: when a request's chunks exceed the CPU tier, the chunks that fit are stored and the rest is offered again (backport of vLLM #66719; `VLLM_DSV41_OFFLOAD_PARTIAL`, default on) | in v37, on by default: 68,435 "cannot store chunks" warnings in 24 h before, 0 in the first 10 minutes after; reload of a 298K-token prefix as before (4.2 s, KL 0.00001) (same section) |
 | 0099 | offload admission control (0084): a slot is held only by live offload work, and the 120 s wait limit is checked at every scheduler step (`VLLM_DSV41_ADMIT_FIX`, default on; `VLLM_DSV41_ADMIT_HOLD_S`) | in v38, on by default: after two waiting requests had held both slots for 289 s (same section) |
+| 0100 | prefill throttle (0031c, 0073, 0074b): a throttled request that holds a loaded KV no longer ends the scheduling pass, a waiting foreground request switches the throttle on only when it can use the pause, and a guard ends a pause without progress after 15 s (`VLLM_DSV41_DEFER_FIX`, default on; `VLLM_DSV41_DEFER_STALL_S`) | in v39, on by default: after seven stalls of 30–110 s without any token in one night; in the same state a second foreground request now gets its first token after 0.4 s ("The prefill throttle no longer stalls the engine") |
 | recipe switches | `VLLM_MOE_GATE_FIRST=1` (recipe patch 0018: the router GEMM before the shared-expert fork) and `VLLM_EXL3_MOE_SMOE_SHARED=1` (the shared expert inside the routed-expert kernel as one more pick per token, instead of its own launches); since 21.10. also `EXL3_CPU_PIN=5-9,15-19` (the plugin pins every thread of the vLLM processes to the Cortex-X925 cores) | step 3; `EXL3_CPU_PIN`: with 0064 in step 3 of "From v12 to v22" |
 
-Up to 0090 all new switches are off by default; without them the image behaves like v4i. The later steps act without
-a switch: 0091 and 0095 are fixes, 0096, 0098 and 0099 are on by default (their switches turn them off); 0097 is off
+Up to 0090 all new switches are off by default; without them the image behaves like v4i. The later steps act without a
+switch: 0091 and 0095 are fixes, 0096, 0098, 0099 and 0100 are on by default (their switches turn them off); 0097 is off
 by default. `serve/serve_example.sh` sets the switches we used with v24; the settings added since are named in the dated
-sections. `docker/Dockerfile` rebuilds the image from a locally built recipe image (its `docker/files/` are the
-files of v38); `patches/` holds the diffs, each with what, why, measurements and switches in its header.
+sections. `docker/Dockerfile` rebuilds the image from a locally built recipe image (its `docker/files/` are the files of
+v39); `patches/` holds the diffs, each with what, why, measurements and switches in its header.
 
 **Rule for 0031:** keep `long-prefill-token-threshold × (max-num-seqs − 1) < max-num-batched-tokens` (we use
 max-num-batched-tokens / 8 with 8 seqs since 23.10., / 4 with 4 seqs before). vLLM stops throttling once a request is left waiting after a release step
@@ -772,9 +774,57 @@ still 18 of 18. By our analysis the patch would not have shortened the stall of 
 outside the admission control; it repairs the bookkeeping and the limit. For scale: in the four days on v37 the log
 had 249 / 33 / 96 / 110 waits for a slot per day and 1 / 0 / 0 / 4 waiters that gave up.
 
+## The prefill throttle no longer stalls the engine (image v39, 16.12.)
+
+One patch on top of v38: v39 = v38 + 0100 (16.12.), Python only. Published is
+`ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v39`. 0100 is on by default; `VLLM_DSV41_DEFER_FIX=0` gives the
+behaviour of v38.
+
+**What we saw.** In the night of 16.12. the engine produced no token for 30 to 110 s, seven times, although requests
+waited. Each time the log showed `KV fetch: 1 completed waiting`, and after that the scheduler admitted nothing. The
+load was three parallel foreground agent runs beside background work at priority 10.
+
+**Cause.** The stall needs `--scheduling-policy priority`, the prefill throttle (`VLLM_PREFILL_THROTTLE_MIN_PRIO=5`),
+`VLLM_DSV41_FG_WAIT_THROTTLE=1` (0073) and the KV offload. It is in the fairness patches 0031c, 0073 and 0074b, not in
+the offload code.
+
+1. A background request (priority 5 or higher) has finished its KV load. It waits in the queue of KV holders, which
+   the scheduler reads before the normal waiting queue (0074b).
+2. A foreground request waits in the normal queue. With 0073 a waiting foreground request switches the throttle on.
+3. The throttle stops the background request, and the code ended the whole scheduling pass at that point (`break`).
+   The foreground request was never read, so it kept the throttle on.
+4. Only the release step ended this: every `VLLM_PREFILL_EVERY_N_STEPS` engine steps one pass runs without the
+   throttle. With our value of 100000 and about 1 ms per idle step that is up to about 110 s.
+
+The same fault has a second form: all seats are taken by throttled background prefills while a foreground request
+waits.
+
+**0100.**
+
+- (a) A throttled request in the queue of KV holders is skipped for this pass and keeps its place. The scan goes on,
+  so the foreground request behind it is scheduled in the same step.
+- (b) A waiting foreground request switches the throttle on only when it can use the pause: a seat is free, or a
+  running request is not a throttled prefill.
+- (c) A guard: when the throttle held back work and for `VLLM_DSV41_DEFER_STALL_S` (15 s) no token was scheduled and
+  no KV load was in flight, one pass runs without the throttle and logs one WARNING (at most one per 60 s).
+
+The throttle itself is unchanged: a background prefill still does not compute beside a foreground request.
+
+| Check | v38 | v39 |
+|---|---|---|
+| scheduler test on CPU with the production classes `Scheduler` and `AsyncScheduler` and a fake KV connector, 7 scenarios | blocks in 4 of 7 (also v39 with the switch off) | passes 7 of 7 |
+| live, two runs: a foreground request decodes, a background request has loaded its KV and waits, a second foreground request arrives; its time to first token | not measured live; the log of 16.12. shows 30–110 s in this state | 0.43 s and 0.39 s; the background request starts after the first foreground request has finished |
+| T=0 probe, 4 texts | – | 4 of 4 identical to v38 |
+| WARNING lines of the guard (c) after the start | – | 0 |
+
+How to count such stalls in a vLLM log: count the intervals of the throughput lines with 0 tokens/s while requests
+wait. Counting `Running: 0` misses most of them, because a throttled prefill is listed as running. With that mistake
+we first counted 3 stalls instead of 7.
+
 ## DeepSeek-V4.1-Flash-1214 (15.12.)
 
-The same recipe, the same image (v38) and the same flags serve the 1214 release; no engine change was needed. Our
+The same recipe, the same image (v38) and the same flags serve the 1214 release; no engine change was needed. Since
+16.12. we run it on v39 ("The prefill throttle no longer stalls the engine"). Our
 quant: [HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark](https://huggingface.co/HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark)
 (198.8 GB; EXL3 at 2.75 bpw, 87.33 GiB per rank, dense K5 / head K6, native drafter with dense K5 and experts K2),
 served with TP 2, max-model-len 1,048,576 and a KV pool of 2,346,339 tokens (4.5 GiB per rank, see "Tips";
@@ -787,8 +837,8 @@ took 20 h from the start of the download to serving, 14 h 04 min of it the exper
 hf download HeNryous/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark --local-dir ~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
   --local-dir ~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark
-# same path on both nodes, then on the head node (image v38 also in Quick start steps 1 and 4):
-IMAGE=ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v38 SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2 \
+# same path on both nodes, then on the head node (image v39 also in Quick start steps 1 and 4):
+IMAGE=ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v39 SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2 \
   MODEL_DIR=$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark \
   HEAD=<head-host> WORKER=<worker-host> bash serve/serve_example.sh
 ```

@@ -14,8 +14,8 @@ RECIPE=${RECIPE:-$HOME/dgx-spark-deepseek-v41}      # git clone https://github.c
 export HEAD=${HEAD:?set HEAD=<head node hostname>} WORKER=${WORKER:?set WORKER=<worker node hostname>}
 export FAB_IF=${FAB_IF:-enp1s0f0np0} FAB_HCA=${FAB_HCA:-rocep1s0f0}   # fabric netdev and its RoCE device (DGX Spark names)
 # IMAGE, MODEL_DIR and SERVED can be set from outside; MODEL_DIR and SERVED select the release. The defaults are 1017 on
-# image v24. For DeepSeek-V4.1-Flash-1214 (README, "DeepSeek-V4.1-Flash-1214") we run image v38, same settings:
-#   IMAGE=ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v38 SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2 \
+# image v24. For DeepSeek-V4.1-Flash-1214 (README, "DeepSeek-V4.1-Flash-1214") we run image v39, same settings:
+#   IMAGE=ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v39 SERVED=DeepSeek-V4.1-Flash-1214-EXL3-Spark-TP2 \
 #   MODEL_DIR=$HOME/models/DeepSeek-V4.1-Flash-1214-EXL3-2.75bpw-DGX-Spark HEAD=... WORKER=... bash serve/serve_example.sh
 export IMAGE=${IMAGE:-ghcr.io/henryous/deepseek-v41-1017-dgx-spark:v24}
 export MODEL_DIR=${MODEL_DIR:-$HOME/models/DeepSeek-V4.1-Flash-1017-EXL3-2.75bpw-DGX-Spark}   # incl. the two Engram shards of the same release (scripts/download_model.sh, REL=1214 for 1214)

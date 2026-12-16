@@ -53,6 +53,55 @@ _DSV41_BG_IDLE_FILE = _dsv41_os.environ.get("VLLM_DSV41_BG_IDLE_FILE", "")
 _DSV41_SPEC_RESERVE_PER_GROUP = (
     _dsv41_os.environ.get("VLLM_DSV41_SPEC_RESERVE_PER_GROUP", "1").strip() != "0"
 )
+# dsv41 patch 0100 (16.12.2026): the prefill throttle (0031c/0073/0074b) must not leave the engine idle. Incident
+# 16.12.2026 (7 times in one night, 30-110 s each, 0 tokens/s with 9-13 requests waiting): a background request
+# (priority >= VLLM_PREFILL_THROTTLE_MIN_PRIO) whose KV load had finished sat in kv_holding_waiting, which is scanned
+# before `waiting`. A foreground request waited in `waiting`. The waiting foreground request switched the throttle on
+# (0073), the throttled background request ended the scheduling pass (`break`), so the foreground request was never
+# scanned and kept the throttle on. Only the release step (every VLLM_PREFILL_EVERY_N_STEPS = 100000 steps, about
+# 110 s of idle steps) ended it. With the fix (default on, VLLM_DSV41_DEFER_FIX=0 = v38 behaviour):
+#   (a) a throttled request from kv_holding_waiting is skipped for this pass; the requests behind it are scanned;
+#   (b) a WAITING foreground request switches the throttle on only while a request seat is free or a running
+#       request still makes progress (with all seats taken by throttled background prefills it cannot be admitted,
+#       and the throttle would keep those seats taken);
+#   (c) stall guard: when the throttle held back work and no token was scheduled and no KV load was in flight for
+#       VLLM_DSV41_DEFER_STALL_S seconds (default 15, 0 = off), one pass runs without the throttle (one WARNING).
+_DSV41_DEFER_FIX = _dsv41_os.environ.get("VLLM_DSV41_DEFER_FIX", "1").strip() != "0"
+try:
+    _DSV41_DEFER_STALL_S = float(_dsv41_os.environ.get("VLLM_DSV41_DEFER_STALL_S", "15") or 0)
+except ValueError:
+    _DSV41_DEFER_STALL_S = 15.0
+
+
+def _dsv41_fg_wait_counts(seat_free, running_progress, fix=None):
+    """0100 (b): whether a WAITING foreground request may switch the prefill throttle on: a seat is free for
+    it, or a running request is not a throttled prefill (it goes on and frees its seat)."""
+    if fix is None:
+        fix = _DSV41_DEFER_FIX
+    return bool(seat_free) or bool(running_progress) or not fix
+
+
+def _dsv41_stall_release(idle_since, now, limit=None, fix=None):
+    """0100 (c): True when the throttle has held back work for `limit` seconds with nothing scheduled or loading."""
+    if limit is None:
+        limit = _DSV41_DEFER_STALL_S
+    if fix is None:
+        fix = _DSV41_DEFER_FIX
+    return bool(fix and limit > 0 and idle_since is not None and now - idle_since >= limit)
+
+
+def _dsv41_stall_clock(idle_since, now, throttled, scheduled_tokens, load_in_flight, stall_pass):
+    """0100 (c): the new start of the idle period under the throttle (None = no such period).
+    The period runs while passes hold back work (`throttled`), schedule no token and no KV load is in flight.
+    A guard pass (`stall_pass`) that still schedules nothing restarts the period, so the next one comes a full
+    limit later."""
+    if scheduled_tokens > 0 or load_in_flight:
+        return None
+    if stall_pass:
+        return now
+    if not throttled:
+        return None
+    return now if idle_since is None else idle_since
 # dsv41 patch 0075 (22.10.2026): the worker skips the decoder replay (layers past the last KV source) of a prefill chunk
 # that trims and leaves more than a window (models/deepseek_v41/replay_skip.py). That is exact only if the next chunk
 # trims too (more than prefix_replay_tokens rows), so a text request with more than a window left never gets a chunk
@@ -437,6 +486,13 @@ class Scheduler(SchedulerInterface):
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager.kv_cache_spec, MambaSpec)
         )
+        logger.info(
+            "dsv41 patch 0100: prefill throttle never idles the engine %s (throttled KV holders are skipped, "
+            "a waiting foreground request counts only with a free seat or a progressing request, stall guard "
+            "%.0f s)",
+            "on" if _DSV41_DEFER_FIX else "off",
+            _DSV41_DEFER_STALL_S if _DSV41_DEFER_FIX else 0.0,
+        )
         if self.num_spec_tokens:
             logger.info(
                 "dsv41 patch 0091 (#59880): spec decode step reserves %d blocks over %d KV "
@@ -728,23 +784,50 @@ class Scheduler(SchedulerInterface):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
+        # dsv41 patch 0100 (b): a waiting foreground request counts only while a request seat is free or a
+        # running request is not a throttled prefill
+        dsv41_fg_wait = _dsv41_fg_wait_counts(
+            len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs,
+            any(
+                not (r.is_prefill_chunk and r.priority >= _DSV41_THROTTLE_MIN_PRIO)
+                for r in self.running
+            ),
+        )
         defer_prefills = (
             throttle_prefills and not self.prefill_capacity_bound
         ) and (any(
             r.priority < _DSV41_THROTTLE_MIN_PRIO
             if _DSV41_THROTTLE_MIN_PRIO > 0 else not r.is_prefill_chunk
             for r in self.running
-        ) or (_DSV41_FG_WAIT_THROTTLE and _DSV41_THROTTLE_MIN_PRIO > 0 and any(
+        ) or (dsv41_fg_wait and (_DSV41_FG_WAIT_THROTTLE and _DSV41_THROTTLE_MIN_PRIO > 0 and any(
             r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.waiting
         ) or any(  # dsv41 0074b (review 24.10.): also foreground requests waiting in kv_holding_waiting
             r.priority < _DSV41_THROTTLE_MIN_PRIO for r in self.kv_holding_waiting
-        )))  # dsv41 0073: also while a foreground request WAITS (its admission step then carries no background
+        ))))  # dsv41 0073: also while a foreground request WAITS (its admission step then carries no background
         # chunk; before, the in-flight steps each held a ~0.7 s background chunk and the first token took 3-5 s).
         # dsv41 0031c: with a priority floor, throttle while a foreground request runs (decode OR prefill;
         # 0031b counted only decoding ones, so background chunks also ate the budget of a foreground prefill).
         # Admission of a WAITING foreground request needs budget left after the background chunks of a release
         # step (else prefill_capacity_bound switches the throttle off and it starves: 150 s TTFT on 18.10.):
         # keep long_prefill_token_threshold x (max_num_seqs - 1) < max_num_batched_tokens.
+
+        # dsv41 patch 0100 (c): stall guard. dsv41_throttled = the throttle held back a request in this pass.
+        dsv41_throttled = False
+        dsv41_stall_pass = False
+        if defer_prefills and _dsv41_stall_release(
+            getattr(self, "_dsv41_defer_idle_since", None), scheduled_timestamp
+        ):
+            if scheduled_timestamp - getattr(self, "_dsv41_defer_warned", -1e9) >= 60.0:
+                self._dsv41_defer_warned = scheduled_timestamp
+                logger.warning(
+                    "dsv41 patch 0100: no token scheduled and no KV load in flight for %.1f s while the prefill "
+                    "throttle held back work (running %d, waiting %d, holding KV %d); this pass runs without "
+                    "the throttle",
+                    scheduled_timestamp - self._dsv41_defer_idle_since,
+                    len(self.running), len(self.waiting), len(self.kv_holding_waiting),
+                )
+            defer_prefills = False
+            dsv41_stall_pass = True
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -816,6 +899,7 @@ class Scheduler(SchedulerInterface):
             if defer_prefills and request.is_prefill_chunk and request.priority >= _DSV41_THROTTLE_MIN_PRIO:
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
+                dsv41_throttled = True  # dsv41 patch 0100 (c)
                 req_index += 1
                 continue
 
@@ -1351,6 +1435,18 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = 0
                 elif (defer_prefills and num_computed_tokens < request.num_tokens - 1
                       and request.priority >= _DSV41_THROTTLE_MIN_PRIO):
+                    dsv41_throttled = True  # dsv41 patch 0100 (c)
+                    if (
+                        _DSV41_DEFER_FIX
+                        and _DSV41_THROTTLE_MIN_PRIO > 0
+                        and request_queue is self.kv_holding_waiting
+                    ):
+                        # dsv41 patch 0100 (a): a throttled background request that holds KV blocks is
+                        # scanned before every request in `waiting`. Ending the pass here kept a waiting
+                        # foreground request from being scanned, and that request kept the throttle on.
+                        # Skip it for this pass (it keeps its blocks and its place) and scan on.
+                        skip_request(request_queue)
+                        continue
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
@@ -1661,13 +1757,23 @@ class Scheduler(SchedulerInterface):
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
-            if not defer_prefills:
+            if not defer_prefills and not dsv41_stall_pass:  # dsv41 patch 0100 (c): a guard pass is no release step
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if _DSV41_DEFER_FIX and _DSV41_DEFER_STALL_S > 0:
+            # dsv41 patch 0100 (c): since when the throttle has held back work with nothing scheduled or loading
+            self._dsv41_defer_idle_since = _dsv41_stall_clock(
+                getattr(self, "_dsv41_defer_idle_since", None),
+                scheduled_timestamp,
+                dsv41_throttled,
+                total_num_scheduled_tokens,
+                total_num_scheduled_tokens <= 0 and self._dsv41_kv_load_in_flight(),
+                dsv41_stall_pass,
+            )
 
         assert token_budget >= 0
         assert input_budget >= 0
@@ -2290,6 +2396,14 @@ class Scheduler(SchedulerInterface):
         ]
         return GrammarOutput(
             structured_output_request_ids, bitmask, num_acceptable_drafts
+        )
+
+    def _dsv41_kv_load_in_flight(self) -> bool:
+        """dsv41 patch 0100 (c): whether an async KV load has not finished yet (the engine is not idle then)."""
+        return any(
+            r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and r.request_id not in self.finished_recving_kv_req_ids
+            for r in self.kv_holding_waiting
         )
 
     def _dsv41_pause_prio(self) -> int:
