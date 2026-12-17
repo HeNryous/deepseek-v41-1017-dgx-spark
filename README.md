@@ -373,7 +373,7 @@ The serving image of the [sudoingX recipe](https://github.com/sudoingX/dgx-spark
 | 0091 | upstream vLLM fixes backported onto 6e517b15: #59096, #59880, #61174, #63165 + #61000, #59504 | in v30, no switch: T=0 text identical to v29, no speed change (same section) |
 | 0095 | tool-call parser: `<｜DSML｜ tool_calls>` is a second start of a tool block (backport of vLLM #62517) | in v35, no switch: the opener no longer leaks into `content` (see "Parser fix, faster chat rendering, …") |
 | 0096 | chat rendering without quadratic work in tool loops, and a bounded segment token cache in the API server (`VLLM_DSV41_SEGMENT_CACHE_MB`, default 64, 0 = off) | in v35, on by default: prompt and token ids identical to v32; preparing the next step of a 500-turn agent loop (269K tokens) 567 → 20 ms, measured offline (same section) |
-| 0097 | near-tie acceptance of DSpark drafts: a draft token with p ≥ k · max p is accepted without the exact test (`VLLM_DSV41_NEAR_TIE_K`, or per request with `VLLM_DSV41_NEAR_TIE_REQ=1` and `vllm_xargs {"near_tie_k": k}`); not exact at T > 0 | in v36, off by default. k 0.7: +25–29 % decode on thinking text and code, but repetition loops in long agent sessions (17 of 32 replays, exact 3 of 56); **in use for background requests only** (same section) |
+| 0097 | near-tie acceptance of DSpark drafts: a draft token with p ≥ k · max p is accepted without the exact test (`VLLM_DSV41_NEAR_TIE_K`, or per request with `VLLM_DSV41_NEAR_TIE_REQ=1` and `vllm_xargs {"near_tie_k": k}`); not exact at T > 0 | in v36, off by default. k 0.7: +25–29 % decode on thinking text and code, but repetition loops in long agent sessions (17 of 32 replays, exact 3 of 56); in use for background requests only from 03.12. to 17.12., **off for all requests since 17.12.** (same section) |
 | 0098 | KV offload: when a request's chunks exceed the CPU tier, the chunks that fit are stored and the rest is offered again (backport of vLLM #66719; `VLLM_DSV41_OFFLOAD_PARTIAL`, default on) | in v37, on by default: 68,435 "cannot store chunks" warnings in 24 h before, 0 in the first 10 minutes after; reload of a 298K-token prefix as before (4.2 s, KL 0.00001) (same section) |
 | 0099 | offload admission control (0084): a slot is held only by live offload work, and the 120 s wait limit is checked at every scheduler step (`VLLM_DSV41_ADMIT_FIX`, default on; `VLLM_DSV41_ADMIT_HOLD_S`) | in v38, on by default: after two waiting requests had held both slots for 289 s (same section) |
 | 0100 | prefill throttle (0031c, 0073, 0074b): a throttled request that holds a loaded KV no longer ends the scheduling pass, a waiting foreground request switches the throttle on only when it can use the pause, and a guard ends a pause without progress after 15 s (`VLLM_DSV41_DEFER_FIX`, default on; `VLLM_DSV41_DEFER_STALL_S`) | in v39, on by default: after seven stalls of 30–110 s without any token in one night; in the same state a second foreground request now gets its first token after 0.4 s ("The prefill throttle no longer stalls the engine") |
@@ -731,13 +731,40 @@ is broadcast.
   accepted without a draw, so sampling cannot leave the loop. In both sessions the trigger was a task that came
   again and again with nothing new to do. The test of 16.11. could not see this: it had single answers, no agent
   history with tool calls and recurring tasks.
-- **What we run since 03.12.:** `VLLM_DSV41_NEAR_TIE_REQ=1`, and our proxy adds k 0.7 only to background requests
-  (mainly the memory service: JSON extraction, thinking off, T 0.1). Interactive and agent requests are verified
-  exactly again, which costs the agent the gain (172 → 139 characters/s at 3 streams). For the background class we
-  found no harm: of 19,622 memory-service requests with k 0.7 none ran into the length limit (before, without it:
-  39 of 31,860). Eight pairs k 0.7 / exact on a loaded engine gave speed ratios of 1.71 / 1.54 / 1.09 / 1.11 / 1.05 /
-  0.91 / 1.27 / 1.13, median 1.12. k 0.9 is not a safe middle (1 of 12 looped). If you try near-tie, test it on long
-  agent histories, not on single answers.
+- **What we ran from 03.12. to 17.12.:** `VLLM_DSV41_NEAR_TIE_REQ=1`, and our proxy added k 0.7 only to background
+  requests (mainly the memory service: JSON extraction, thinking off, T 0.1). Interactive agent requests were
+  verified exactly again, which cost the agent the gain (172 → 139 characters/s at 3 streams). For the memory
+  service we found no harm: of 19,622 memory-service requests with k 0.7 none ran into the length limit (before,
+  without it: 39 of 31,860). Eight pairs k 0.7 / exact on a loaded engine gave speed ratios of 1.71 / 1.54 / 1.09 /
+  1.11 / 1.05 / 0.91 / 1.27 / 1.13, median 1.12. k 0.9 is not a safe middle (1 of 12 looped). If you try near-tie,
+  test it on long agent histories, not on single answers.
+- **Since 17.12. no request uses near-tie.** The background class was wider than we had in mind: our scheduled agent
+  jobs (thinking on, tools, histories of 160K–260K tokens) also ran in it, so they still got k 0.7. With the 1017
+  weights we saw little of it: from 04.12. to 15.12. 6 of 702 runs of four scheduled jobs had a turn cut for a
+  repetition loop. With the 1214 weights (15.12.–17.12.) it was 9 of 111 runs, and 7 of 20 runs of one job. The agent
+  temperature changed together with the weights (1.0 → 0.6), so the two periods differ in more than the weights. On
+  17.12. we replayed three real cut-off points of that job on 1214 (the same request sent again and again, T 1.0,
+  effort max, 2 streams):
+
+  | request | k 0.7 | exact |
+  |---|---|---|
+  | scheduled agent job at 248,461 tokens | 5 of 20 loop, 1 of 20 hits the length limit | 0 of 20 |
+  | the same job at 163,557 tokens | 0 of 10 (T 0.6: 0 of 10) | 0 of 10 |
+  | the same job at 258,520 tokens | 0 of 10 | 0 of 10 |
+
+  At the first point the reasoning was three times as long with k 0.7 (median 6,834 against 2,214 characters), so
+  the turn took longer although each token was cheaper (median 62 s against 23 s; the engine served other requests
+  during the test, so the times are rough). A higher temperature did not prevent it: on 17.12. we had set the
+  agent back to T 1.0 to test that, and the cut at this point happened in service at T 1.0. Limits of the test: the
+  loop came back at one of three points, and the replay is not the original request (26 tools instead of 22, the
+  rebuilt history has 83–86 % of the characters). So this is one more case, not a rate. It agrees with the table of
+  03.12. above.
+
+  Our proxy now sends no `near_tie_k` for any client (the engine switch `VLLM_DSV41_NEAR_TIE_REQ=1` is still set;
+  without the field the exact test runs). The price is the gain of the memory service (median 1.12 above). What we
+  take from it: near-tie is a risk for every request with thinking on and a long history, not only for the
+  interactive ones, and in our service 1214 looped more often with it than 1017 did. If you use near-tie, decide
+  per request (thinking off, no tools), not per client class.
 
 **0098: the KV offload stores the chunks that fit (`VLLM_DSV41_OFFLOAD_PARTIAL`, default on, 0 = as v36).** Backport
 of vLLM #66719 (merged 22.11.; its issue #66696 is 4× GB10 with this model and the tiering offload), adapted to our
@@ -956,6 +983,10 @@ parallel requests; with 1214 bundling more it is worth watching.
 before). It passes our gates for KL, speed, long context, memory and corruption and our vision and tool-call smoke
 tests. Whether it is the better model for agent work we cannot show on our own tests yet, because they are at the
 ceiling for both models.
+
+One difference showed up in service: with near-tie acceptance (0097, k 0.7) scheduled agent jobs fell into
+reasoning loops more often with 1214 than with 1017 (9 of 111 runs against 6 of 702; the temperature differed too).
+Since 17.12. no request uses near-tie; numbers in the section on 0097 above.
 
 ## Tips that helped on GB10
 
