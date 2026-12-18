@@ -763,8 +763,13 @@ is broadcast.
   Our proxy now sends no `near_tie_k` for any client (the engine switch `VLLM_DSV41_NEAR_TIE_REQ=1` is still set;
   without the field the exact test runs). The price is the gain of the memory service (median 1.12 above). What we
   take from it: near-tie is a risk for every request with thinking on and a long history, not only for the
-  interactive ones, and in our service 1214 looped more often with it than 1017 did. If you use near-tie, decide
-  per request (thinking off, no tools), not per client class.
+  interactive ones, and in our service 1214 looped more often with it than 1017 did.
+
+  "Thinking off" alone is not a safe rule either. The source project measured that side (1017, T 1, k 0.5): with
+  thinking off, 3 of 72 hard tasks ran to the 65,536-token limit and its repetition detector cut one more (exact
+  mode: none). With thinking on it saw no harm, but its test had no long agent session. Our only data without harm
+  is the memory service: thinking off, T 0.1, JSON answers of a few hundred tokens. If you use near-tie, decide per
+  request, not per client class, and keep it to requests of that kind: low temperature and short answers.
 
 **0098: the KV offload stores the chunks that fit (`VLLM_DSV41_OFFLOAD_PARTIAL`, default on, 0 = as v36).** Backport
 of vLLM #66719 (merged 22.11.; its issue #66696 is 4× GB10 with this model and the tiering offload), adapted to our
